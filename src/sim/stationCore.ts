@@ -404,6 +404,7 @@ export class StationCore {
             this.y3Sent = true;
             this.y3Tries++;
             this.tY3 = this.now;
+            this.armed = false; // część zaczepów może być już zwolniona; latched zostaje do potwierdzenia siłą
           } else if (this.now - this.tEnter > 1000) this.toFault('NO_SUPPORT');
           break;
         }

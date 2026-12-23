@@ -109,6 +109,28 @@ describe('scenariusze stacji przez parser i model', () => {
     expect(model.activeAlarm).toBeNull();
   });
 
+  it('po RELEASE_FAILED i RESET kotwica nie jest zgłaszana jako uzbrojona, ale zaczepy nadal mogą trzymać', () => {
+    const drv = new ScenarioDriver(scenarioById('T9')!, { ioLines: false });
+    const model = new StationModel();
+    const until = (state: string) => {
+      for (let i = 0; i < 20_000 && !(drv.sim.core.state === state && drv.sim.stateMs > 500); i++) drv.advance(20);
+      drv.sim.command('STATUS');
+      for (const l of drv.sim.drain()) model.consume(parseStationLine(l));
+      return [model.armed, model.latched];
+    };
+    until('IDLE');
+    drv.sim.command('START');
+    drv.advance(100);
+    expect(until('IDLE')).toEqual([true, true]);
+    drv.sim.command('DISCHARGE');
+    drv.advance(100);
+    expect(until('FAULT')).toEqual([false, true]);
+    expect(model.activeAlarm).toBe('RELEASE_FAILED');
+    drv.sim.command('RESET');
+    drv.advance(100);
+    expect(until('IDLE')).toEqual([false, true]);
+  });
+
   it('T14: zanik zasilania zamyka rekord jako niezakończony, a LOG jest włączany ponownie', () => {
     const { cycles, auto } = run('T14', true);
     expect(cycles.map(cycleResultLabel)).toEqual(['NIEZAKOŃCZONE']);

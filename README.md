@@ -166,7 +166,7 @@ tests/           testy Vitest
 
 ## Testy
 
-91 testów obejmuje parsery (w tym niepoprawne ramki), wyznaczanie stanu kotwicy, statystyki i dopasowanie prostej MNK, obliczenia rozrzutu (zgodność z wartością zadaną w symulatorze), eksport CSV oraz stację: zgodność symulatora z programem sterownika w C++, odczyt zapisu jego terminala i scenariusze T1–T14 przez pełną ścieżkę symulator → parser → model, z wierszami IO i bez nich.
+92 testy obejmują parsery (w tym niepoprawne ramki), wyznaczanie stanu kotwicy, statystyki i dopasowanie prostej MNK, obliczenia rozrzutu (zgodność z wartością zadaną w symulatorze), eksport CSV oraz stację: zgodność symulatora z programem sterownika w C++, odczyt zapisu jego terminala i scenariusze T1–T14 przez pełną ścieżkę symulator → parser → model, z wierszami IO i bez nich.
 
 ## Logotypy
 

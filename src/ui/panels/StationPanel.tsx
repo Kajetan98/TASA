@@ -286,12 +286,14 @@ export function StationPanel() {
             <>
               <Grafcet state={row && !stale ? row.state : null} visited={cyc?.stagesVisited ?? []} />
               <p className="chart-caption">
-                Grubsza ramka: etapy odwiedzone w bieżącym lub ostatnim cyklu. Gdy odchyłka zostanie wykryta w etapie 4 już po zatrzaśnięciu zaczepów (przy S2), sterownik przechodzi do etapu 8 zamiast 9.
+                Grubsza ramka: etapy odwiedzone w bieżącym lub ostatnim cyklu. Alarmy zatrzymujące napęd (np. DOOR, SENSOR, RELEASE_FAILED) prowadzą do stanu Alarm bezpośrednio z bieżącego etapu. Odchyłka wykryta przy S2, po zatrzaśnięciu zaczepów, prowadzi z etapu 4 do 8 zamiast 9.
               </p>
               {m.latched && !stale && (
                 <p style={{ margin: '8px 0 0' }}>
                   <Status tone="warn">
-                    {m.armed ? 'Kotwica uzbrojona: sprężyny napięte, zawleczka powinna pozostać w kotwicy.' : 'Zaczepy mogą trzymać napięte sprężyny. Nie zdejmuj kotwicy przed rozładowaniem (DISCHARGE).'}
+                    {row?.state === 'IDLE' && m.armed
+                      ? 'Kotwica uzbrojona: sprężyny napięte, zawleczka powinna pozostać w kotwicy.'
+                      : 'Zaczepy mogą trzymać napięte sprężyny. Nie zdejmuj kotwicy przed rozładowaniem (DISCHARGE).'}
                   </Status>
                 </p>
               )}

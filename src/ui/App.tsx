@@ -37,7 +37,7 @@ function LinkChip({ who, e, now }: { who: string; e: SourceEngine; now: number }
   const setTab = useApp((st) => st.setTab);
   const icon = s === 'ok' ? 'link' : s === 'off' ? 'unlink' : s === 'connecting' ? 'dot' : 'crit';
   const how =
-    s === 'off' ? 'rozłączony' : s === 'connecting' ? 'łączenie' : s === 'error' ? 'błąd połączenia' : s === 'stale' ? `brak ramek ${fmtAge(e.age(now))}` : `${transportKindLabel[e.transport!.kind]}, ${fmtAge(e.age(now))}`;
+    s === 'off' ? 'brak połączenia' : s === 'connecting' ? 'łączenie' : s === 'error' ? 'błąd połączenia' : s === 'stale' ? `brak ramek ${fmtAge(e.age(now))}` : `${transportKindLabel[e.transport!.kind]}, ${fmtAge(e.age(now))}`;
   return (
     <button type="button" className="linkchip" data-state={s} onClick={() => setTab('connections')} aria-label={`${who}: ${how}`}>
       <span style={{ gridRow: 'span 2', color: s === 'stale' || s === 'error' ? 'var(--crit-text)' : 'var(--ink-2)' }}>

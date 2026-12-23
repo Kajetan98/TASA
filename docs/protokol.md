@@ -3,7 +3,7 @@
 Wersja protokołu modułu kotwicy: **1**. Dokument opisuje dwa źródła danych:
 
 - A. moduł pomiarowy kotwicy (STM32 + IMU + 12 czujników Halla + czujnik tarczy, łączność Bluetooth LE przez XIAO ESP32-S3),
-- B. sterownik stacji uzbrajania (STM32 Nucleo-F446RE, USB-serial, istniejący format `t, stan, x, F`).
+- B. sterownik stacji uzbrajania (STM32 Nucleo-L476RG, USB-serial, format wierszy z `src/main.cpp` programu sterownika).
 
 Wartości oznaczone "do potwierdzenia" są zebrane w `src/config/tasa.ts`.
 
@@ -164,61 +164,134 @@ Wszystkie czasy pochodzą z `t_us` mikrokontrolera. Czas odbioru ramek w przegl�
 
 ## B. Sterownik stacji uzbrajania
 
+Opis odpowiada programowi sterownika z archiwum `stacja_uzbrajania_poprawiona.zip` (23.12.2026): `src/main.cpp` i `src/core/station.cpp`.
+
 ### B.1 Warstwa transportowa
 
-USB-serial przez ST-LINK VCP płytki Nucleo-F446RE, 115200 8N1 (do potwierdzenia), Web Serial API w Chrome/Edge. Ten sam format można przesyłać przez WebSocket.
+USB-serial przez ST-LINK VCP płytki Nucleo-L476RG, 115200 8N1, Web Serial API w Chrome/Edge. Ten sam format można przesyłać przez WebSocket.
 
 ### B.2 Polecenia aplikacja → sterownik
 
-Linie tekstowe zakończone `\n` (do potwierdzenia: `\n` lub `\r\n`):
+Linie tekstowe zakończone `\n`:
 
-| Polecenie | Działanie w sterowniku |
-|---|---|
-| `START` | rozpoczęcie cyklu uzbrajania |
-| `DISCHARGE` | kontrolowane rozładowanie (etap 8) |
-| `RESET` | kasowanie alarmu, bazowanie |
-| `STATUS` | odczyt stanu |
-| `ZERO` | tarowanie czujnika siły |
-| `CAL <siła_N>` | kalibracja współczynnika N/licznik znaną siłą (format argumentu do potwierdzenia) |
+| Polecenie | Działanie | Kiedy sterownik je przyjmuje |
+|---|---|---|
+| `START` | cykl uzbrajania | stan `IDLE`, S3, S6, bez STOP, `latched=0` |
+| `DISCHARGE` | rozładowanie kontrolowane (etap 8) | stan `IDLE`, S3, S6, bez STOP |
+| `RESET` | kasowanie alarmu i bazowanie | stan `FAULT`, S6, bez STOP |
+| `STATUS` | jeden wiersz stanu (B.4) | zawsze |
+| `ZERO` | zero czujnika siły | stany `IDLE` i `FAULT` |
+| `CAL <siła N>` | współczynnik N/jednostkę ze znanej siły, kropka dziesiętna | stany `IDLE` i `FAULT` |
+| `LOG` | przełącza tryb LOG (włącza lub wyłącza) | zawsze |
 
-Aplikacja nie ma poleceń omijających blokady ani sterujących wyjściami M1, Y1–Y3 bezpośrednio. Blokady realizują sterownik i sprzęt (S6, STOP, przekaźnik K1, warunki zwolnienia Y3).
+Polecenia odrzucone sterownik zwykle pomija bez odpowiedzi. Gdy po `START`, `DISCHARGE` lub `RESET` stan nie zmieni się przez 1 s, aplikacja wyświetla warunki przyjęcia polecenia.
 
-### B.3 Wiersz LOG (istniejący format, bez zmian w firmware)
+Dwa zapytania aplikacja wysyła sama, bo tylko odczytują stan:
 
-Co 20 ms:
+- `LOG`, gdy po połączeniu przez 1 s nie ma wierszy LOG albo ustały one na 2 s (po starcie sterownika tryb LOG jest wyłączony); najwyżej 3 próby z rzędu, nigdy przy przychodzących wierszach;
+- `STATUS` po wejściu sterownika w stan `IDLE` lub `FAULT`.
+
+Aplikacja nie ma poleceń omijających blokady ani sterujących wyjściami bezpośrednio. Blokady realizują sterownik i sprzęt (S6, STOP, przekaźnik K1, warunki impulsu Y3).
+
+### B.3 Wiersz LOG
+
+Co 20 ms: `t_ms,STAN,x,F`
 
 ```
-t, stan, x, F
-12340, 4, 201.35, 512.7
+12340,COCK,201.35,512.7
 ```
 
 | Pole | Znaczenie |
 |---|---|
-| `t` | czas sterownika; jednostka wykrywana automatycznie z odstępu wierszy (ms lub s) albo ustawiona w konfiguracji |
-| `stan` | numer etapu GRAFCET 0–8 |
-| `x` | położenie płyty [mm] |
-| `F` | siła na płycie [N]; `nan` lub puste pole = brak próbki |
+| `t_ms` | czas od startu sterownika [ms]; cofnięcie się czasu oznacza ponowne uruchomienie |
+| `STAN` | nazwa stanu z `stateName()` |
+| `x` | położenie płyty od S1 [mm] |
+| `F` | ostatnia próbka siły [N] |
 
-Parser akceptuje separator `,` `;` lub tabulator ze spacjami, kropkę dziesiętną i pomija wiersz nagłówka.
-
-### B.4 Wiersze dodatkowe (opcjonalne rozszerzenie firmware)
-
-Format nie wymaga zmian w firmware: wiersze inne niż LOG są rozpoznawane, jeżeli zawierają poniższe elementy, a pozostałe trafiają do konsoli.
-
-| Wiersz | Przykład | Użycie w aplikacji |
+| Stan | Etap GRAFCET | Znaczenie |
 |---|---|---|
-| alarm | `ALARM SPRING_SLOPE slope=21.31` | dowolny wiersz zawierający kod alarmu jako osobne słowo dodaje wpis do listy alarmów |
-| kasowanie | `ALARM NONE` lub `ALARM CLEAR` | oznaczenie alarmów jako skasowanych przez sterownik |
-| wejścia/wyjścia | `IO S1=1 S2=0 S3=1 S4=1 S5=1 S6=1 STOP=0 START=0 M1=0 Y1=1 Y2=1 Y3=0` | lampki; zalecane wysyłanie przy każdej zmianie i w odpowiedzi na `STATUS` |
-| stan | `STATUS stan=6 S1=1 ... alarm=NONE` | jak `IO`, dodatkowo etap i aktywny alarm |
-| potwierdzenie | `OK START`, `ERR START DOOR` | konsola |
+| `INIT` | – | zawleczka (jeżeli jest kotwica) i bazowanie do S1 |
+| `IDLE` | 0 | oczekiwanie |
+| `CLAMP` | 1 | zacisk szczęk |
+| `PIN` | 2 | wsunięcie zawleczki |
+| `APPROACH` | 3 | dojazd do oparcia prętów |
+| `COCK` | 4 | naciąg |
+| `BACKOFF` | 5 | cofnięcie o 5 mm i siła resztkowa |
+| `RETURN` | 6 | kotwica uzbrojona, powrót do S1 |
+| `RETRY` | 7 | powrót po nieudanej próbie; po 2. próbie przejście do etapu 8 |
+| `D_CLAMP`, `D_APPROACH`, `D_PIN_OUT`, `D_RELEASE`, `D_RETRACT` | 8 | rozładowanie: zacisk, podparcie przy S2, wysunięcie zawleczki, impuls Y3, cofanie |
+| `ABORT_RETRACT` | 9 | przerwanie naciągu przed zatrzaśnięciem zaczepów, powrót do S1 |
+| `RELEASE` | – | zwolnienie szczęk |
+| `FAULT` | – | alarm, wymaga `RESET` |
 
-Znaczenie logiczne: `1` oznacza stan aktywny czujnika (S6 = 1: osłona zamknięta, STOP = 1: wyłącznik zatrzymania wciśnięty), niezależnie od tego, czy obwód jest normalnie zamknięty.
+Odchyłkę wykrytą w naciągu i nieudaną 2. próbę sterownik zgłasza dopiero po powrocie płyty do S1 (etap 9) albo po rozładowaniu (etap 8). Wyjątkiem jest awaria krańcówki S2 po możliwym zatrzaśnięciu zaczepów: wtedy zatrzymuje się od razu w `FAULT`.
 
-Bez wierszy `IO`/`STATUS` lampki pokazują "brak danych"; aplikacja nie odtwarza stanu wejść z numeru etapu.
+### B.4 Pozostałe wiersze
 
-Kody alarmów: `SPRING_SLOPE`, `BAD_STROKE`, `SPRING_FORCE`, `ARM_FAILED`, `DOOR`, `SENSOR`, `OVERLOAD`, a także `NO_SUPPORT` (opisany w podrozdziale 7.10.6 pracy). Nieznany kod w wierszu `ALARM <KOD>` jest wyświetlany bez tłumaczenia.
+| Wiersz | Użycie w aplikacji |
+|---|---|
+| `IDLE NONE armed=1 latched=1 x=0.00 F=0.3` | odpowiedź na `STATUS`: stan, alarm, kotwica uzbrojona, zaczepy mogą trzymać sprężyny |
+| `FAULT RELEASE_FAILED (zaczepy moga byc zatrzasniete)` | wpis na liście alarmów; dopisek ustawia ostrzeżenie w rekordzie próby |
+| `kForceZeroCounts=84210.0`, `kForceNPerCount=0.00023842` | stałe kalibracji do wpisania w `src/config.h` |
+| `BRAK KALIBRACJI …`, `BLAD: …`, `ODRZUCONO: …`, `START odrzucony: …` | komunikat na ekranie |
 
-### B.5 Utrata łączności
+Kody alarmów: `STOP`, `DOOR`, `TIMEOUT`, `OVERLOAD`, `SENSOR`, `BAD_CONTACT`, `BAD_STROKE`, `SPRING_SLOPE`, `SPRING_FORCE`, `ARM_FAILED`, `NO_SUPPORT`, `RELEASE_FAILED`. Nieznany kod jest wyświetlany bez tłumaczenia.
 
-Brak wiersza ze sterownika dłużej niż 500 ms (tryb LOG wysyła wiersz co 20 ms) blokuje przyciski poleceń i wyświetla komunikat. Przyciski wracają po odebraniu kolejnego wiersza.
+### B.5 Stan wejść i wyjść (proponowane uzupełnienie programu)
+
+Program sterownika nie wysyła stanu S1–S6, STOP i wyjść. Bez tego lampki i stan S3–S6 w oknie potwierdzenia pokazują "brak danych"; aplikacja nie odtwarza ich z nazwy stanu. Uzupełnienie `src/main.cpp` wysyła wiersz przy zmianie i co 500 ms:
+
+```
+IO S=10101100 Y=01000 M=0
+```
+
+`S`: S1–S6, STOP, START; `Y`: Y1A, Y1B, Y2A, Y2B, Y3; `M`: ruch płyty. 1 oznacza stan aktywny (S6 = 1: osłona zamknięta, STOP = 1: zatrzymanie). Zmiana nie dotyka maszyny stanów `station.cpp`:
+
+```diff
+@@ -4,12 +4,32 @@
+ #include <string.h>
+ #include "core/station.h"
+ #include "hal_stm32.h"
++#include "pins.h"
+ 
+ static Stm32Hal hal;
+ static Station station(hal);
+ static bool logOn = false;
+ static uint32_t tLog = 0;
+ 
++// Stan wejść i wyjść dla TASA Monitor: "IO S=<S1..S6,STOP,START> Y=<Y1A,Y1B,Y2A,Y2B,Y3> M=<ruch płyty>".
++// Wysyłany przy zmianie i co 500 ms; razem z wierszem LOG mieści się w buforze nadawczym portu (64 B).
++static void sendIo() {
++  static char last[32] = "";
++  static uint32_t tIo = 0;
++  static float xPrev = 0;
++  const Inputs i = hal.inputs();
++  const float x = hal.positionMm();
++  const bool m = x != xPrev;
++  xPrev = x;
++  char b[32];
++  snprintf(b, sizeof b, "IO S=%d%d%d%d%d%d%d%d Y=%d%d%d%d%d M=%d", i.s1, i.s2, i.s3, i.s4, i.s5, i.s6, i.stop, i.start,
++           digitalRead(PIN_Y1A), digitalRead(PIN_Y1B), digitalRead(PIN_Y2A), digitalRead(PIN_Y2B), digitalRead(PIN_Y3), m);
++  if (!strcmp(b, last) && millis() - tIo < 500) return;
++  strcpy(last, b);
++  tIo = millis();
++  Serial.println(b);
++}
++
+ static void handleSerial() {
+   static char buf[32]; static uint8_t n = 0;
+   while (Serial.available()) {
+@@ -57,5 +77,6 @@
+     tLog = millis();
+     Serial.print(tLog); Serial.print(','); Serial.print(stateName(station.state())); Serial.print(',');
+     Serial.print(station.positionMm(), 2); Serial.print(','); Serial.println(station.forceN(), 1);
++    sendIo();
+   }
+ }
+```
+
+Uzupełnienie skompilowano z programem i modelem mechaniki z `test/sim_hal.h` na komputerze (atrapa płytki). Nie było kompilowane dla Nucleo-L476RG ani uruchamiane na płytce.
+
+### B.6 Utrata łączności
+
+Brak wiersza ze sterownika dłużej niż 500 ms blokuje przyciski poleceń i wyświetla komunikat. Przyciski wracają po odebraniu kolejnego wiersza.

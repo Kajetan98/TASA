@@ -1,4 +1,4 @@
-import { stageInfo } from '../config/tasa';
+import { stateInfo } from '../config/tasa';
 import { alarmInfo } from '../domain/alarms';
 import type { SummaryValue, TrialRecord } from '../store/trials';
 import { localDateTime } from './format';
@@ -76,8 +76,8 @@ export function trialCsv(t: TrialRecord, fmt: CsvFormat): string {
     for (const a of s.alarms) out.push([a.t, a.code, alarmInfo(a.code).title, a.text, localDateTime(a.at)]);
     out.push([]);
     out.push(['Dane LOG']);
-    out.push(['t [s]', 'Etap', 'Opis etapu', 'x [mm]', 'F [N]']);
-    for (const r of s.rows) out.push([r.t, r.stage, stageInfo(r.stage).short, r.x, r.F]);
+    out.push(['t [s]', 'Stan', 'Etap', 'Opis', 'x [mm]', 'F [N]']);
+    for (const r of s.rows) out.push([r.t, r.state ?? null, r.stage, r.state ? stateInfo(r.state).short : null, r.x, r.F]);
   }
 
   if (t.drop) {

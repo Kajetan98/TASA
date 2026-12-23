@@ -6,7 +6,7 @@ Aplikacja statyczna (Vite + React + TypeScript), bez serwera. Build tworzy jeden
  Transport (Web Serial | Web Bluetooth | WebSocket | Symulator)
         │  tekst (fragmenty linii)
         ▼
- LineSplitter ── linie ──► parser kotwicy (JSON)   parser stacji (t, stan, x, F + rozszerzenia)
+ LineSplitter ── linie ──► parser kotwicy (JSON)   parser stacji (LOG, STATUS, FAULT, IO)
                                    │                          │
                                    ▼                          ▼
                      AnchorModel (stan, IMU, łącze,   StationModel (etap, F(x), I/O,
@@ -37,13 +37,17 @@ src/
     simulator.ts         transport podłączony do symulatora
   sim/
     rng.ts               generator pseudolosowy z ziarnem (powtarzalne przebiegi)
-    stationSim.ts        model stacji: płyta, sprężyny, zaczepy, czujnik siły, sekwencja etapów 0–8
-    stationScenarios.ts  scenariusze T1–T7 z oczekiwanym wynikiem
+    firmwareConfig.ts    parametry programu sterownika (kopia src/config.h)
+    stationCore.ts       maszyna stanów sterownika (przeniesiony station.cpp)
+    stationSim.ts        model mechaniki (sim_hal.h) i terminal sterownika (main.cpp)
+    stationScenarios.ts  scenariusze T1–T14 i kalibracja, z oczekiwanym wynikiem
     anchorSim.ts         model modułu: zrzut, szczyt IMU, obrót tarczy, zwolnienie popychaczy
   domain/
     stats.ts             średnia, odchylenie standardowe, prosta MNK
     anchorState.ts       wyznaczanie stanu kotwicy z czujników
     activation.ts        detekcja zdarzenia, okno danych, obliczenia rozrzutu
+    stationModel.ts      stan stacji z odebranych wierszy
+    stationPolicy.ts     automatyczne LOG i STATUS
     stationAnalysis.ts   analiza naciągu: nachylenie, siła szczytowa, siła resztkowa, rozpoznanie cyklu
     alarms.ts            kody alarmów i opisy po polsku
   store/                 stan aplikacji (zustand), modele źródeł, rejestr prób (IndexedDB)
@@ -67,15 +71,19 @@ src/
 
 ## Rozpoznawanie cyklu uzbrajania
 
-Rekord próby otwiera wyjście z etapu 0 lub 6 do etapu roboczego (1–5, 7, 8). Przejście 6 → 8 (polecenie DISCHARGE na uzbrojonej kotwicy) zamyka rekord uzbrojenia i otwiera rekord rozładowania. Rekord zamyka się, gdy:
+Rekord próby otwiera pierwszy wiersz LOG z etapem 1–9. Cykl zaczynający się od etapu 8 jest rozładowaniem, pozostałe są uzbrojeniem. Rekord zamyka powrót sterownika do `IDLE` albo alarm `FAULT`. Rekord jest oznaczany jako niezakończony po ponownym uruchomieniu sterownika (czas `t_ms` się cofa), rozłączeniu i zmianie scenariusza symulacji.
 
-- etap wraca do 0 (przerwanie z alarmem, koniec rozładowania),
-- etap 6 trwa bez ruchu płyty przez `ARM_RECORD_SETTLE_S` (uzbrojona, płyta w S1),
-- płyta stoi 30 s z aktywnym alarmem (zatrzymanie, np. SENSOR/OVERLOAD),
-- użytkownik zmienia scenariusz symulacji albo rozłącza źródło.
+Rekord zawiera wiersze LOG, alarmy, impulsy Y3 (jeżeli sterownik wysyła wiersze IO) oraz dla każdej próby naciągu: dopasowanie prostej F(x) metodą najmniejszych kwadratów z tymi samymi granicami co w sterowniku (od 3 mm do 1,5 mm przed końcem skoku), siłę szczytową ze średniej ok. 100 ms, skok i siłę resztkową. Oczekiwane nachylenie w ponowionej próbie wynika z siły resztkowej poprzedniej próby (209,6 N na niezatrzaśnięty zaczep).
 
-Rekord zawiera wiersze LOG, alarmy, impulsy Y3 (z wierszy IO) oraz dla każdej próby naciągu: dopasowanie prostej F(x) metodą najmniejszych kwadratów (z pominięciem początku i ostatnich 1,5 mm skoku), siłę szczytową, skok i siłę resztkową. Oczekiwane nachylenie w ponowionej próbie aplikacja szacuje z siły resztkowej poprzedniej próby (ok. 210 N na niezatrzaśnięty zaczep) i oznacza je jako szacunek.
+## Zgodność symulatora z programem sterownika
+
+Symulator stacji jest przeniesieniem programu sterownika na TypeScript, a nie osobnym modelem. Dwa testy porównują go z oryginałem:
+
+- `tests/firmwareParity.test.ts`: przejścia stanów w scenariuszach T1–T14 z programu w C++ (`tests/fixtures/firmware_transitions.json`, bez szumu czujnika). Wymagana jest ta sama kolejność stanów, czas przejścia z dokładnością do 20 ms i położenie do 0,06 mm.
+- `tests/firmwareTerminal.test.ts`: zapis terminala z `main.cpp` skompilowanego z atrapą płytki (`tests/fixtures/firmware_terminal.log`).
+
+Po zmianie w programie sterownika trzeba przenieść ją do `src/sim/firmwareConfig.ts` lub `src/sim/stationCore.ts` i wygenerować pliki odniesienia od nowa.
 
 ## Ocena scenariuszy w trybie symulacji
 
-Panel stacji porównuje wynik z oczekiwanym, gdy wykonano wszystkie kroki operatora, płyta poruszyła się po ostatnim poleceniu i stoi od 1,5 s. Porównanie korzysta wyłącznie z odebranych wierszy (etap, alarmy, impulsy Y3, S1, M1), a nie ze stanu wewnętrznego symulatora.
+Panel stacji porównuje wynik z oczekiwanym, gdy wykonano wszystkie kroki operatora, sterownik zmienił stan po ostatnim poleceniu, jest w `IDLE` lub `FAULT`, a płyta stoi od 1 s. Porównanie korzysta wyłącznie z odebranych wierszy.

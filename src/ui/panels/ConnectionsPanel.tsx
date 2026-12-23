@@ -29,8 +29,8 @@ function SourceCard({ which }: { which: 'anchor' | 'station' }) {
           { kind: 'websocket', hint: 'Mostek radiowy lub mostek Python wysyłający linie JSON.' },
         ]
       : [
-          { kind: 'simulator', hint: 'Symulator sterownika ze scenariuszami T1–T7.' },
-          { kind: 'serial', hint: 'Nucleo-F446RE przez USB (ST-LINK VCP), format t, stan, x, F.', disabled: !isWebSerialSupported() },
+          { kind: 'simulator', hint: 'Symulator programu sterownika ze scenariuszami T1–T14.' },
+          { kind: 'serial', hint: 'Nucleo-L476RG przez USB (ST-LINK VCP), 115200 b/s.', disabled: !isWebSerialSupported() },
           { kind: 'websocket', hint: 'Mostek przekazujący wiersze sterownika.' },
         ];
   const age = eng.age(now);
@@ -114,9 +114,10 @@ function SimSettings() {
       {st ? (
         <div style={{ display: 'grid', gap: 6, marginBottom: 12 }}>
           <label className="check"><input type="checkbox" checked={st.linkPaused} onChange={(e) => { st.linkPaused = e.target.checked; force((n) => n + 1); }} /> Przerwij łącze (test blokady poleceń po {LINK_TIMEOUT_MS} ms)</label>
-          <label className="check"><input type="checkbox" checked={sim.doorClosed} onChange={(e) => { sim.doorClosed = e.target.checked; force((n) => n + 1); }} /> Osłona S6 zamknięta</label>
-          <label className="check"><input type="checkbox" checked={sim.anchorPresent} onChange={(e) => { sim.anchorPresent = e.target.checked; force((n) => n + 1); }} /> Kotwica w gnieździe (S3)</label>
-          <label className="check"><input type="checkbox" checked={stationSim.extensions} onChange={(e) => { stationSim.setExtensions(e.target.checked); force((n) => n + 1); }} /> Firmware wysyła wiersze IO/STATUS/ALARM (wyłączone: tylko LOG i alarm w tekście)</label>
+          <label className="check"><input type="checkbox" checked={sim.s6} onChange={(e) => { sim.s6 = e.target.checked; force((n) => n + 1); }} /> Osłona S6 zamknięta</label>
+          <label className="check"><input type="checkbox" checked={sim.s3} onChange={(e) => { sim.s3 = e.target.checked; force((n) => n + 1); }} /> Kotwica w gnieździe (S3)</label>
+          <label className="check"><input type="checkbox" checked={!sim.stopBtn} onChange={(e) => { sim.stopBtn = !e.target.checked; force((n) => n + 1); }} /> STOP zwolniony (obwód zamknięty)</label>
+          <label className="check"><input type="checkbox" checked={stationSim.ioLines} onChange={(e) => { stationSim.ioLines = sim.cfg.ioLines = e.target.checked; force((n) => n + 1); }} /> Sterownik wysyła wiersze IO (rozszerzenie z docs/protokol.md; obecny program ich nie wysyła)</label>
         </div>
       ) : (
         <p className="muted">Stacja nie jest połączona z symulatorem.</p>

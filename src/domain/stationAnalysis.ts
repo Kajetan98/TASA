@@ -1,7 +1,8 @@
 import {
-  ARM_RECORD_SETTLE_S,
+  COCK_STROKE_MM,
   FIT_END_MARGIN_MM,
   FIT_SKIP_START_MM,
+  PEAK_AVG_ROWS,
   PUSHER_COUNT,
   RESIDUAL_FORCE_LIMIT_N,
   RESIDUAL_ONE_LATCH_N,
@@ -15,7 +16,10 @@ import { fitLine } from './stats';
 
 export interface StationRow {
   t: number;
-  stage: number;
+  /** Nazwa stanu sterownika; brak w rekordach zapisanych przed wersją z nazwami stanów. */
+  state?: string;
+  /** Krok GRAFCET 0–9; null dla bazowania, zwolnienia szczęk i alarmu. */
+  stage: number | null;
   x: number;
   F: number | null;
 }
@@ -64,11 +68,13 @@ export function analyzeAttempt(a: CockAttempt): void {
   const fx: number[] = [];
   const fy: number[] = [];
   let peak = -Infinity;
+  let sum = 0;
   for (let i = 0; i < a.xs.length; i++) {
     const d = a.xs[i] - a.x0;
     const F = a.Fs[i];
-    if (d > 10 && F > peak) peak = F;
-    if (d >= FIT_SKIP_START_MM && a.xs[i] <= xLast - FIT_END_MARGIN_MM) {
+    sum += F - (i >= PEAK_AVG_ROWS ? a.Fs[i - PEAK_AVG_ROWS] : 0);
+    if (d > 10 && i >= PEAK_AVG_ROWS) peak = Math.max(peak, sum / PEAK_AVG_ROWS);
+    if (d >= FIT_SKIP_START_MM && d <= COCK_STROKE_MM - FIT_END_MARGIN_MM) {
       fx.push(a.xs[i]);
       fy.push(F);
     }
@@ -154,47 +160,39 @@ export interface StationCycle {
   alarms: StationAlarmEntry[];
   stagesVisited: number[];
   attempts: CockAttempt[];
-  y3Pulses: number;
-  finalStage: number | null;
+  /** null, gdy sterownik nie wysyła wierszy IO. */
+  y3Pulses: number | null;
+  /** Ostatni stan sterownika w rekordzie. */
+  finalState: string | null;
+  /** Etap 6 osiągnięty bez późniejszego rozładowania. */
   armed: boolean;
-  /** Rejestracja rozpoczęta w trakcie cyklu (po połączeniu). */
+  /** Sterownik ostrzegł, że zaczepy mogą trzymać napięte sprężyny. */
+  latchedWarning: boolean;
+  /** Rekord nie obejmuje całego cyklu: połączenie w trakcie albo przerwanie rejestracji. */
   partial: boolean;
 }
 
 /**
- * Otwiera rekord przy wyjściu z etapu 0 lub 6 do etapu roboczego, zamyka przy powrocie do etapu 0
- * albo po ustaleniu się etapu 6 bez ruchu płyty.
+ * Rekord próby: otwiera go pierwszy wiersz z krokiem 1–9, a zamyka powrót sterownika do IDLE,
+ * alarm (FAULT) albo ponowne bazowanie (INIT). Cykl zaczynający się od kroku 8 jest rozładowaniem.
  */
 export class CycleRecorder {
   private cycle: StationCycle | null = null;
   private analyzer = new CockAnalyzer();
-  private prevStage: number | null = null;
-  private stillSince: number | null = null;
-  private lastX: number | null = null;
+  private prevState: string | null = null;
 
   get active(): StationCycle | null {
     return this.cycle;
   }
 
-  get analyzerAttempts(): CockAttempt[] {
-    return this.analyzer.attempts;
-  }
-
   /** Dodaje wiersz; zwraca zamknięty cykl albo null. */
-  addRow(row: StationRow): StationCycle | null {
-    const prev = this.prevStage;
-    this.prevStage = row.stage;
-    let closedEarly: StationCycle | null = null;
-    // Rozładowanie uzbrojonej kotwicy (6 → 8) zamyka rekord uzbrojenia i otwiera rekord rozładowania.
-    if (this.cycle && prev === 6 && row.stage === 8) {
-      const last = this.cycle.rows[this.cycle.rows.length - 1];
-      closedEarly = this.close(last ?? row);
-    }
-    const working = row.stage !== 0 && row.stage !== 6;
-    if (!this.cycle && working && (prev === 0 || prev === 6 || prev === null)) {
+  addRow(row: StationRow & { state: string }): StationCycle | null {
+    const prev = this.prevState;
+    this.prevState = row.state;
+    if (!this.cycle && row.stage !== null && row.stage >= 1) {
       this.analyzer = new CockAnalyzer();
       this.cycle = {
-        kind: prev === 6 && row.stage === 8 ? 'rozładowanie' : 'uzbrojenie',
+        kind: row.stage === 8 ? 'rozładowanie' : 'uzbrojenie',
         startT: row.t,
         endT: null,
         startedAt: new Date().toISOString(),
@@ -202,52 +200,46 @@ export class CycleRecorder {
         alarms: [],
         stagesVisited: [],
         attempts: this.analyzer.attempts,
-        y3Pulses: 0,
-        finalStage: null,
+        y3Pulses: null,
+        finalState: null,
         armed: false,
-        partial: prev === null,
+        latchedWarning: false,
+        partial: prev !== 'IDLE',
       };
     }
     const c = this.cycle;
-    if (!c) return closedEarly;
+    if (!c) return null;
     c.rows.push(row);
     this.analyzer.add(row);
-    if (!c.stagesVisited.includes(row.stage)) c.stagesVisited.push(row.stage);
-
-    if (this.lastX !== null && Math.abs(row.x - this.lastX) < 0.005) {
-      if (this.stillSince === null) this.stillSince = row.t;
-    } else this.stillSince = null;
-    this.lastX = row.x;
-
-    const settled6 = row.stage === 6 && this.stillSince !== null && row.t - this.stillSince >= ARM_RECORD_SETTLE_S;
-    const back0 = row.stage === 0 && prev !== 0 && prev !== null;
-    const stuck = this.stillSince !== null && row.t - this.stillSince >= 30 && c.alarms.length > 0;
-    if (settled6 || back0 || stuck) return this.close(row);
-    return closedEarly;
+    if (row.stage && !c.stagesVisited.includes(row.stage)) c.stagesVisited.push(row.stage);
+    return row.state === 'IDLE' || row.state === 'FAULT' || row.state === 'INIT' ? this.close(row.state === 'INIT') : null;
   }
 
-  addAlarm(a: StationAlarmEntry): void {
-    if (this.cycle) this.cycle.alarms.push(a);
+  addAlarm(a: StationAlarmEntry, latched: boolean): void {
+    if (!this.cycle) return;
+    this.cycle.alarms.push(a);
+    if (latched) this.cycle.latchedWarning = true;
   }
 
-  addY3Pulse(): void {
-    if (this.cycle) this.cycle.y3Pulses++;
+  /** Stan wyjścia Y3 z wiersza IO: `pulse` = zbocze narastające. */
+  noteY3(pulse: boolean): void {
+    if (this.cycle) this.cycle.y3Pulses = (this.cycle.y3Pulses ?? 0) + (pulse ? 1 : 0);
   }
 
-  /** Wymuszone zamknięcie (rozłączenie, zatrzymanie z alarmem). */
+  /** Zamknięcie niepełnego rekordu (rozłączenie, zanik zasilania sterownika, zmiana scenariusza). */
   flush(): StationCycle | null {
-    const c = this.cycle;
-    if (!c) return null;
-    const last = c.rows[c.rows.length - 1];
-    return last ? this.close(last) : ((this.cycle = null), null);
+    this.prevState = null;
+    return this.cycle ? this.close(true) : null;
   }
 
-  private close(row: StationRow): StationCycle {
+  private close(incomplete: boolean): StationCycle {
     const c = this.cycle!;
     for (const a of c.attempts) if (!a.finished) analyzeAttempt(a);
-    c.endT = row.t;
-    c.finalStage = row.stage;
-    c.armed = row.stage === 6;
+    const last = c.rows[c.rows.length - 1];
+    c.endT = last.t;
+    c.finalState = last.state ?? null;
+    c.armed = c.stagesVisited.includes(6) && !c.stagesVisited.includes(8);
+    if (incomplete) c.partial = true;
     this.cycle = null;
     return c;
   }

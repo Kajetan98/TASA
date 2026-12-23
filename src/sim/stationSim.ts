@@ -1,623 +1,359 @@
-import {
-  APPROACH_MM,
-  BACKOFF_MM,
-  COCK_SPEED_MM_S,
-  COCK_STROKE_MM,
-  CONTACT_FORCE_N,
-  FAST_SPEED_MM_S,
-  FIT_END_MARGIN_MM,
-  FIT_SKIP_START_MM,
-  MAX_COCK_ATTEMPTS,
-  OVERLOAD_FORCE_N,
-  PEAK_FORCE_N,
-  PRELOAD_FORCE_N,
-  PUSHER_COUNT,
-  RESIDUAL_FORCE_LIMIT_N,
-  RESIDUAL_ONE_LATCH_N,
-  SLOPE_NOMINAL_N_PER_MM,
-  SLOPE_TOLERANCE,
-  STATION_LOG_PERIOD_MS,
-} from '../config/tasa';
-import { IncrementalLineFit } from '../domain/stats';
+import { FW } from './firmwareConfig';
 import { Rng } from './rng';
+import type { Inputs, StationHal } from './stationCore';
+import { StationCore } from './stationCore';
 
 /**
- * Symulator stacji uzbrajania odtwarzający zachowanie sterownika opisane w pracy
- * (podrozdziały 6.7, 7.5, 7.10.4–7.10.5). Emuluje firmware: generuje wiersze LOG `t, stan, x, F`
- * co 20 ms oraz wiersze rozszerzenia (IO, STATUS, ALARM, OK/ERR).
- *
- * Parametry modelu oznaczone jako "sym." są założeniami symulatora, a nie danymi sprzętu.
+ * Symulator stacji: model mechaniki (przeniesiony z `test/sim_hal.h`) i terminal szeregowy
+ * (przeniesiony z `src/main.cpp`) wokół maszyny stanów StationCore. Wysyła te same wiersze
+ * co sterownik: `t_ms,STAN,x,F` w trybie LOG, odpowiedź STATUS i wiersze `FAULT <KOD>`.
  */
 
-export type LatchFault = 'ok' | 'permanent' | 'transient';
+const X0 = 190.0; // położenie oparcia prętów o popychacze [mm]
+const STROKE = 43.3;
+const XC = X0 + STROKE; // położenie zatrzaśnięcia zaczepów [mm]
+const K_CONTACT = 500 / 6; // sztywność kontaktu na jedną sprężynę [N/mm]
+const LOG_PERIOD_MS = 20;
+const IO_PERIOD_MS = 500;
+
+interface Spring {
+  present: boolean;
+  hookOk: boolean;
+  releaseOk: boolean;
+  latched: boolean;
+  scale: number;
+}
 
 export interface StationSimConfig {
-  springsPresent: boolean[];
-  latchFaults: LatchFault[];
-  /** Odchylenie standardowe szumu czujnika siły [N]. Praca: 1 N. */
+  /** Numery (1–6) sprężyn usuniętych. */
+  missing: number[];
+  /** Numery zaczepów, które się nie zatrzaskują. */
+  hookFault: number[];
+  /** Numery zaczepów, które nie zwalniają sprężyny po impulsie Y3. */
+  releaseFault: number[];
+  /** Mnożnik siły sprężyn. */
+  scale: number;
+  s2Ok: boolean;
+  /** Kotwica w gnieździe już przy włączeniu sterownika. */
+  anchorAtBoot: boolean;
+  startHeldAtBoot: boolean;
+  /** Czujnik siły skalibrowany (stałe wpisane w config.h). */
+  calibrated: boolean;
+  /** Położenie płyty przy włączeniu [mm]. */
+  xBoot: number;
+  /** Odchylenie standardowe szumu czujnika siły [N]. */
   noiseN: number;
   seed: number;
-  /** Czy firmware wysyła wiersze IO/STATUS/ALARM (rozszerzenie protokołu). */
-  extensions: boolean;
-  /** Czas od włączenia sterownika do początku symulacji [ms] (wartość pola t). */
-  bootOffsetMs: number;
+  /** Proponowane rozszerzenie firmware: wiersze IO ze stanem wejść i wyjść (docs/protokol.md, B.5). */
+  ioLines: boolean;
 }
 
 export const defaultStationSimConfig = (): StationSimConfig => ({
-  springsPresent: Array(PUSHER_COUNT).fill(true),
-  latchFaults: Array(PUSHER_COUNT).fill('ok'),
+  missing: [],
+  hookFault: [],
+  releaseFault: [],
+  scale: 1,
+  s2Ok: true,
+  anchorAtBoot: false,
+  startHeldAtBoot: false,
+  calibrated: true,
+  xBoot: 20,
   noiseN: 1,
   seed: 7,
-  extensions: true,
-  bootOffsetMs: 1520,
+  ioLines: true,
 });
 
-// Parametry modelu mechaniki.
-const K_CONTACT = 500; // sztywność kontaktu pręt–popychacz [N/mm], praca 7.10.5
-// Sztywność i napięcie wstępne jednej sprężyny w osi płyty dobrane tak, aby po szeregowym
-// połączeniu z kontaktem pręt–popychacz charakterystyka na płycie miała 25,6 N/mm i 277 N (praca 6.7).
-const KS_EFF = SLOPE_NOMINAL_N_PER_MM / PUSHER_COUNT;
-const KS = (KS_EFF * K_CONTACT) / (K_CONTACT - KS_EFF);
-const PRE = ((PRELOAD_FORCE_N / PUSHER_COUNT) * (K_CONTACT + KS)) / K_CONTACT;
-const P_LATCH = COCK_STROKE_MM; // ugięcie sprężyny, przy którym zaczep się zatrzaskuje [mm]
-const X_CONTACT = APPROACH_MM; // położenie oparcia prętów o popychacze [mm]
-const X_S2 = X_CONTACT + P_LATCH + 0.55; // krańcówka S2 [mm] (sym.)
-const ACCEL = 50; // przyspieszenie rampy [mm/s²], praca 7.10.6
-const ACTUATOR_DELAY_MS = 400; // opóźnienie siłowników Y1/Y2 do potwierdzenia czujnikiem (sym.)
-const SENSOR_PERIOD_MS = 3; // czujnik siły ok. 320 próbek/s, praca 7.10.1
-const SENSOR_TIMEOUT_MS = 50; // brak próbki w ruchu → SENSOR, praca 7.10.4
-const FIT_CHECK_MM = 20; // droga, po której sterownik sprawdza nachylenie (sym., do potwierdzenia)
-const STROKE_TOL_MM = 2; // tolerancja skoku (sym., do potwierdzenia)
-const Y3_PULSE_MS = 200; // czas impulsu Y3 (sym.)
-const SETTLE_MS = 300; // pomiar siły resztkowej po zatrzymaniu (sym.)
-const STATION_OPS_MS = 1200; // pozostałe operacje stacji i przejścia sterowania (sym.)
-
-type SensorMode = 'ok' | 'dropout' | 'saturated';
-
-interface Pusher {
-  present: boolean;
-  fault: LatchFault;
-  latched: boolean;
-  /** Ugięcie sprężyny [mm] względem położenia swobodnego (oparcia). */
-  p: number;
-  latchAttempts: number;
-  /** Numer próby naciągu, w której zaczep był ostatnio sprawdzany. */
-  latchTriedIn: number;
+/** Naruszenia bezpieczeństwa: stany, do których sterownik nie może doprowadzić. */
+export interface SafetyCounters {
+  y3: number;
+  arrows: number;
+  pin: number;
+  unclamp: number;
+  move: number;
 }
 
-export interface StationSimSnapshot {
-  t: number;
-  stage: number;
-  x: number;
-  F: number | null;
-  alarms: string[];
-  io: Record<string, boolean>;
-  latched: number;
-  y3Pulses: number;
-  attempts: number;
-}
-
-export class StationSim {
+export class StationSim implements StationHal {
   readonly cfg: StationSimConfig;
-  private rng: Rng;
-  private simMs = 0;
-  private lines: string[] = [];
-
-  // Mechanika
-  x = 0;
-  private v = 0;
-  private vTarget = 0;
-  private pushers: Pusher[];
-  private Ftrue = 0;
-
-  // Czujnik siły
-  sensorMode: SensorMode = 'ok';
-  private lastSampleMs = 0;
-  private lastSample: number | null = 0;
-  private tare = 0;
-  private sampleBuf: number[] = [];
-
-  // Wejścia zewnętrzne (sterowane przez scenariusz lub panel symulatora)
-  doorClosed = true;
-  anchorPresent = true;
-  stopPressed = false;
-  startButton = false;
-
-  // Wyjścia
-  private M1 = false;
-  private Y1 = false;
-  private Y2 = false;
-  private Y3 = false;
-  private y1ChangedMs = -1e9;
-  private y2ChangedMs = -1e9;
-
-  // Sekwencja
-  stage = 0;
-  private sub = 0;
-  private subMs = 0;
-  alarms = new Set<string>();
-  private haltFault = false;
-  attempts = 0;
-  private expectedN = PUSHER_COUNT;
-  private x0 = 0;
-  private fit = new IncrementalLineFit();
-  private fpeak = 0;
-  private slopeChecked = false;
-  private residual = 0;
-  private homing = true;
+  core: StationCore;
+  readonly springs: Spring[];
+  // środowisko
+  s3: boolean;
+  s6 = true;
+  startBtn: boolean;
+  stopBtn = false;
+  sensorOk = true;
+  s2Ok: boolean;
+  forceOffset = 0;
+  calibrated: boolean;
+  // mechanika
+  x: number;
+  v = 0;
   y3Pulses = 0;
-  private settleSum = 0;
-  private settleN = 0;
+  readonly unsafe: SafetyCounters = { y3: 0, arrows: 0, pin: 0, unclamp: 0, move: 0 };
 
+  private ms = 0;
+  private bootMs = 0;
+  private offUntil: number | null = null;
+  private pc: number;
+  private vcmd = 0;
+  private enabled = false;
+  private out = { y1: false, y2i: false, y2r: false, y3: false };
+  private prev = { y1: false, y2i: false, y2r: false, y3: false };
+  private s4 = false;
+  private s5 = false;
+  private tY1 = -1e12;
+  private tY2 = -1e12;
+  private tNextSample = 0;
+  private rng: Rng;
+  private zeroed = false;
+  private logOn = false;
+  private tLog = 0;
+  private tIo = 0;
   private lastIo = '';
-  private nextLogMs = 0;
+  private lines: string[] = [];
+  private lastState = 'INIT';
+  private stateSince = 0;
+  readonly faultsSeen: string[] = [];
 
   constructor(cfg: Partial<StationSimConfig> = {}) {
     this.cfg = { ...defaultStationSimConfig(), ...cfg };
-    this.rng = new Rng(this.cfg.seed);
-    this.pushers = Array.from({ length: PUSHER_COUNT }, (_, i) => ({
-      present: this.cfg.springsPresent[i] ?? true,
-      fault: this.cfg.latchFaults[i] ?? 'ok',
+    const c = this.cfg;
+    this.rng = new Rng(c.seed);
+    this.x = this.pc = c.xBoot;
+    this.s3 = c.anchorAtBoot;
+    this.startBtn = c.startHeldAtBoot;
+    this.s2Ok = c.s2Ok;
+    this.calibrated = c.calibrated;
+    this.springs = Array.from({ length: 6 }, (_, i) => ({
+      present: !c.missing.includes(i + 1),
+      hookOk: !c.hookFault.includes(i + 1),
+      releaseOk: !c.releaseFault.includes(i + 1),
       latched: false,
-      p: 0,
-      latchAttempts: 0,
-      latchTriedIn: -1,
+      scale: c.scale,
     }));
-  }
-
-  /** Czas sterownika [ms] wysyłany w polu t. */
-  get tMs(): number {
-    return this.cfg.bootOffsetMs + this.simMs;
+    this.core = this.boot();
   }
 
   get elapsedMs(): number {
-    return this.simMs;
+    return this.ms;
   }
 
-  /** Odczyt czujnika siły [N] po tarowaniu; null przy braku próbki. */
-  get Fmeas(): number | null {
-    if (this.simMs - this.lastSampleMs > SENSOR_TIMEOUT_MS) return null;
-    return this.lastSample === null ? null : this.lastSample - this.tare;
+  /** Czas w bieżącym stanie sterownika [ms]. */
+  get stateMs(): number {
+    return this.ms - this.stateSince;
   }
 
-  // ───────────── wejścia logiczne ─────────────
-  private get S1() { return this.x <= 0.05; }
-  private get S2() { return this.x >= X_S2 - 0.005; }
-  private get S3() { return this.anchorPresent; }
-  private get S4() { return this.Y1 && this.simMs - this.y1ChangedMs >= ACTUATOR_DELAY_MS; }
-  private get S5() { return this.Y2 ? this.simMs - this.y2ChangedMs >= ACTUATOR_DELAY_MS : this.simMs - this.y2ChangedMs < ACTUATOR_DELAY_MS; }
-  private get S6() { return this.doorClosed; }
-
-  ioState(): Record<string, boolean> {
-    return {
-      S1: this.S1, S2: this.S2, S3: this.S3, S4: this.S4, S5: this.S5, S6: this.S6,
-      STOP: this.stopPressed, START: this.startButton,
-      M1: this.M1, Y1: this.Y1, Y2: this.Y2, Y3: this.Y3,
-    };
+  get latchedHooks(): number {
+    return this.springs.filter((s) => s.present && s.latched).length;
   }
 
-  snapshot(): StationSimSnapshot {
-    return {
-      t: this.tMs,
-      stage: this.stage,
-      x: this.x,
-      F: this.Fmeas,
-      alarms: [...this.alarms],
-      io: this.ioState(),
-      latched: this.pushers.filter((p) => p.present && p.latched).length,
-      y3Pulses: this.y3Pulses,
-      attempts: this.attempts,
-    };
+  get safe(): boolean {
+    return Object.values(this.unsafe).every((n) => n === 0);
   }
 
-  /** Liczba zaczepów zatrzaśniętych (dla oceny scenariuszy). */
-  get latchedCount(): number {
-    return this.pushers.filter((p) => p.present && p.latched).length;
+  private boot(): StationCore {
+    this.bootMs = this.ms;
+    this.logOn = false;
+    this.lastIo = '';
+    this.tLog = this.tIo = 0;
+    if (!this.calibrated) this.log('BRAK KALIBRACJI SILY: ZERO, CAL <N>, potem RESET');
+    const core = new StationCore(this);
+    core.begin();
+    this.stateSince = this.ms;
+    this.lastState = core.state;
+    return core;
   }
 
-  // ───────────── wyjście tekstowe ─────────────
-  private emit(line: string) {
-    this.lines.push(line);
+  /** Zanik zasilania na zadany czas; szczęki (siłownik bistabilny) i płyta zostają w miejscu. */
+  powerLoss(ms: number) {
+    this.motorStop();
+    this.enabled = false;
+    this.out = { ...this.out, y2i: false, y2r: false, y3: false };
+    this.offUntil = this.ms + ms;
   }
 
-  private emitIo(force = false) {
-    if (!this.cfg.extensions) return;
-    const io = this.ioState();
-    const s = Object.entries(io).map(([k, v]) => `${k}=${v ? 1 : 0}`).join(' ');
-    if (force || s !== this.lastIo) {
-      this.lastIo = s;
-      this.emit(`IO ${s}`);
-    }
-  }
-
-  private raise(code: string, detail = '') {
-    if (this.alarms.has(code)) return;
-    this.alarms.add(code);
-    this.emit(this.cfg.extensions ? `ALARM ${code}${detail ? ' ' + detail : ''}` : `FAULT ${code}`);
-  }
-
-  // ───────────── polecenia ─────────────
-  command(raw: string) {
-    const parts = raw.trim().split(/\s+/);
-    const cmd = (parts[0] ?? '').toUpperCase();
-    const ack = (ok: boolean, why = '') => {
-      if (this.cfg.extensions) this.emit(ok ? `OK ${cmd}` : `ERR ${cmd} ${why}`.trim());
-    };
-    switch (cmd) {
-      case 'START': {
-        const why = this.startBlockReason();
-        if (why) return ack(false, why);
-        ack(true);
-        this.attempts = 0;
-        this.expectedN = PUSHER_COUNT;
-        this.enter(1);
-        return;
-      }
-      case 'RESET': {
-        if (!this.S6) return ack(false, 'DOOR');
-        if (this.stopPressed) return ack(false, 'STOP');
-        const hadAlarms = this.alarms.size > 0;
-        this.alarms.clear();
-        this.haltFault = false;
-        if (this.sensorMode !== 'ok') this.sensorMode = 'ok';
-        this.Y3 = false;
-        ack(true);
-        if (hadAlarms && this.cfg.extensions) this.emit('ALARM CLEAR');
-        this.enter(0);
-        this.homing = true;
-        return;
-      }
-      case 'STATUS': {
-        const io = this.ioState();
-        const s = Object.entries(io).map(([k, v]) => `${k}=${v ? 1 : 0}`).join(' ');
-        const alarm = this.alarms.size ? [...this.alarms].join(',') : 'NONE';
-        if (this.cfg.extensions) this.emit(`STATUS stan=${this.stage} ${s} x=${this.x.toFixed(2)} F=${(this.Fmeas ?? NaN).toFixed(1)} alarm=${alarm}`);
-        else this.emit(`stan ${this.stage}`);
-        return;
-      }
-      case 'DISCHARGE': {
-        if (this.stage !== 6) return ack(false, 'NOT_ARMED');
-        if (!this.S6) return ack(false, 'DOOR');
-        if (this.haltFault) return ack(false, 'ALARM');
-        ack(true);
-        this.enter(8);
-        return;
-      }
-      case 'ZERO': {
-        if (this.lastSample !== null) this.tare = this.lastSample;
-        return ack(true);
-      }
-      case 'CAL': {
-        const f = Number(parts[1]);
-        if (!Number.isFinite(f) || f <= 0) return ack(false, 'ARG');
-        if (this.cfg.extensions) this.emit(`OK CAL ${f.toFixed(1)} k=0.00${Math.round(10000 + this.rng.gauss(20))}`);
-        return;
-      }
-      default:
-        if (this.cfg.extensions) this.emit(`ERR ${cmd || '?'} UNKNOWN`);
-    }
-  }
-
-  private startBlockReason(): string | null {
-    if (this.alarms.size > 0) return 'ALARM';
-    if (this.stage !== 0 || this.homing) return 'BUSY';
-    if (!this.S6) return 'DOOR';
-    if (!this.S3) return 'NO_ANCHOR';
-    if (!this.S1) return 'NOT_HOME';
-    return null;
-  }
-
-  // ───────────── sekwencja ─────────────
-  private enter(stage: number) {
-    this.stage = stage;
-    this.sub = 0;
-    this.subMs = this.simMs;
-    this.vTarget = 0;
-    this.v = 0;
-  }
-
-  private setSub(n: number) {
-    this.sub = n;
-    this.subMs = this.simMs;
-  }
-
-  private motor(speed: number) {
-    this.vTarget = speed;
-  }
-
-  private stopMotor() {
-    this.vTarget = 0;
-    this.v = 0;
-  }
-
-  private setY1(on: boolean) {
-    if (this.Y1 !== on) { this.Y1 = on; this.y1ChangedMs = this.simMs; }
-  }
-  private setY2(on: boolean) {
-    if (this.Y2 !== on) { this.Y2 = on; this.y2ChangedMs = this.simMs; }
-  }
-
-  private expectedSlope(): number {
-    return (SLOPE_NOMINAL_N_PER_MM * this.expectedN) / PUSHER_COUNT;
-  }
-
-  private slopeOk(s: number): boolean {
-    return Math.abs(s / this.expectedSlope() - 1) <= SLOPE_TOLERANCE;
-  }
-
-  private abortCock(code: string, detail: string) {
-    this.raise(code, detail);
-    this.stopMotor();
-    this.enter(0);
-    this.homing = true; // płyta wraca do S1 z aktywnym alarmem
-  }
-
-  private control() {
-    const F = this.Fmeas;
-    const moving = this.v !== 0 || this.vTarget !== 0;
-
-    // Warunki ogólne alarmu
-    if (!this.S6 && (moving || (this.stage > 0 && this.stage !== 6))) {
-      if (!this.alarms.has('DOOR')) this.raise('DOOR');
-    }
-    if (!this.S6) {
-      this.stopMotor();
-      if (this.alarms.has('DOOR')) this.haltFault = true;
-    }
-    if (moving && this.simMs - this.lastSampleMs > SENSOR_TIMEOUT_MS) {
-      this.raise('SENSOR');
-      this.haltFault = true;
-      this.stopMotor();
-    }
-    if (F !== null && F > OVERLOAD_FORCE_N) {
-      this.raise('OVERLOAD', `F=${F.toFixed(0)}`);
-      this.haltFault = true;
-      this.stopMotor();
-    }
-    if (this.haltFault) {
-      this.Y3 = false;
-      this.M1 = false;
-      return;
-    }
-
-    const since = this.simMs - this.subMs;
-
-    switch (this.stage) {
-      case 0: {
-        if (this.homing) {
-          if (!this.S1) this.motor(-FAST_SPEED_MM_S);
-          else {
-            this.stopMotor();
-            this.x = 0;
-            this.homing = false;
-            if (this.latchedCount === 0) { this.setY1(false); this.setY2(false); }
-          }
-        }
-        break;
-      }
-      case 1:
-        if (this.sub === 0) { this.setY1(true); this.setSub(1); }
-        else if (this.S4 && since >= ACTUATOR_DELAY_MS + STATION_OPS_MS / 2) this.enter(2);
-        break;
-      case 2:
-        if (this.sub === 0) { this.setY2(true); this.setSub(1); }
-        else if (this.S5 && since >= ACTUATOR_DELAY_MS + STATION_OPS_MS / 2) this.enter(3);
-        break;
-      case 3:
-        if (F !== null && F > CONTACT_FORCE_N) {
-          this.stopMotor();
-          this.x0 = this.x;
-          this.fit.reset();
-          this.fpeak = 0;
-          this.slopeChecked = false;
-          this.enter(4);
-        } else if (this.x > X_S2 + 5) {
-          this.abortCock('NO_SUPPORT', 'brak oparcia');
-        } else this.motor(FAST_SPEED_MM_S);
-        break;
-      case 4: {
-        this.motor(COCK_SPEED_MM_S);
-        const d = this.x - this.x0;
-        if (this.newSample && F !== null) {
-          if (d >= FIT_SKIP_START_MM && d <= COCK_STROKE_MM - FIT_END_MARGIN_MM) this.fit.add(d, F);
-          if (d > 10) this.fpeak = Math.max(this.fpeak, this.avgForce());
-        }
-        if (!this.slopeChecked && d >= FIT_CHECK_MM) {
-          const r = this.fit.result();
-          if (r) {
-            this.slopeChecked = true;
-            if (!this.slopeOk(r.slope)) {
-              this.abortCock('SPRING_SLOPE', `slope=${r.slope.toFixed(2)} expected=${this.expectedSlope().toFixed(2)}`);
-              break;
-            }
-          }
-        }
-        if (this.S2) {
-          this.stopMotor();
-          const r = this.fit.result();
-          if (Math.abs(d - COCK_STROKE_MM) > STROKE_TOL_MM) { this.abortCock('BAD_STROKE', `d=${d.toFixed(1)}`); break; }
-          if (!r || !this.slopeOk(r.slope)) { this.abortCock('SPRING_SLOPE', `slope=${r ? r.slope.toFixed(2) : 'nan'}`); break; }
-          if (Math.abs(this.fpeak / PEAK_FORCE_N - 1) > SLOPE_TOLERANCE) { this.abortCock('SPRING_FORCE', `Fpeak=${this.fpeak.toFixed(0)}`); break; }
-          this.enter(5);
-        }
-        break;
-      }
-      case 5: {
-        const target = X_S2 - BACKOFF_MM;
-        if (this.sub === 0) {
-          if (this.x > target) this.motor(-COCK_SPEED_MM_S);
-          else { this.stopMotor(); this.x = target; this.setSub(1); this.settleSum = 0; this.settleN = 0; }
-        } else if (this.sub === 1) {
-          if (since >= SETTLE_MS / 3 && this.newSample && F !== null) { this.settleSum += F; this.settleN++; }
-          if (since >= SETTLE_MS) {
-            this.residual = this.settleN ? this.settleSum / this.settleN : NaN;
-            this.attempts++;
-            if (this.residual < RESIDUAL_FORCE_LIMIT_N) this.enter(6);
-            else if (this.attempts < MAX_COCK_ATTEMPTS) {
-              this.expectedN = Math.min(PUSHER_COUNT, Math.max(1, Math.round(this.residual / RESIDUAL_ONE_LATCH_N)));
-              this.enter(7);
-            } else {
-              this.raise('ARM_FAILED', `Fres=${this.residual.toFixed(0)}`);
-              this.enter(8);
-            }
-          }
-        }
-        break;
-      }
-      case 6:
-        if (!this.S1) this.motor(-FAST_SPEED_MM_S);
-        else { this.stopMotor(); this.x = 0; }
-        break;
-      case 7:
-        if (!this.S1) this.motor(-FAST_SPEED_MM_S);
-        else { this.stopMotor(); this.x = 0; this.enter(3); }
-        break;
-      case 8:
-        this.discharge(F, since);
-        break;
-    }
-    this.M1 = this.v !== 0 || this.vTarget !== 0;
-  }
-
-  /** Etap 8: kontrolowane rozładowanie (podrozdział 6.6, 7.10.4). */
-  private discharge(F: number | null, since: number) {
-    switch (this.sub) {
-      case 0: // dojazd do oparcia: szybko do wykrycia siły, potem wolno do S2
-        if (this.S2) { this.stopMotor(); this.setSub(1); }
-        else this.motor(F !== null && F > CONTACT_FORCE_N ? COCK_SPEED_MM_S : FAST_SPEED_MM_S);
-        break;
-      case 1: // sprawdzenie podparcia
-        if (F === null || F < CONTACT_FORCE_N) {
-          this.raise('NO_SUPPORT', `F=${F === null ? 'nan' : F.toFixed(0)}`);
-          this.enter(0);
-          this.homing = true;
-        } else { this.setY2(false); this.setSub(2); }
-        break;
-      case 2: // wysunięcie zawleczki
-        if (!this.S5 && since >= ACTUATOR_DELAY_MS) {
-          // Blokada Y3: osłona, kotwica zaciśnięta, zawleczka wysunięta, S2, siła podparcia, etap 8
-          if (this.S6 && this.S4 && !this.S5 && this.S2 && F !== null && F >= CONTACT_FORCE_N) {
-            this.Y3 = true;
-            this.y3Pulses++;
-            for (const p of this.pushers) p.latched = false;
-            this.setSub(3);
-          } else {
-            this.raise('NO_SUPPORT');
-            this.enter(0);
-            this.homing = true;
-          }
-        }
-        break;
-      case 3:
-        if (since >= Y3_PULSE_MS) { this.Y3 = false; this.setSub(4); }
-        break;
-      case 4: // wolne cofanie do zwolnienia sprężyn
-        if (this.x > X_CONTACT - 1) this.motor(-COCK_SPEED_MM_S);
-        else this.setSub(5);
-        break;
-      case 5:
-        if (!this.S1) this.motor(-FAST_SPEED_MM_S);
-        else {
-          this.stopMotor();
-          this.x = 0;
-          this.setY1(false);
-          this.enter(0);
-          this.homing = false;
-        }
-        break;
-    }
-  }
-
-  // ───────────── mechanika ─────────────
-  private newSample = false;
-
-  private avgForce(): number {
-    const b = this.sampleBuf;
-    if (b.length === 0) return 0;
-    return b.reduce((a, c) => a + c, 0) / b.length;
-  }
-
-  private physics(dtMs: number) {
-    const dt = dtMs / 1000;
-    if (!this.S6) this.v = 0; // przekaźnik K1 odcina napęd niezależnie od programu
-    if (this.vTarget === 0) this.v = 0;
-    else if (this.v !== this.vTarget) {
-      const dv = ACCEL * dt;
-      if (Math.abs(this.vTarget - this.v) <= dv) this.v = this.vTarget;
-      else this.v += Math.sign(this.vTarget - this.v) * dv;
-      if (Math.sign(this.v) !== Math.sign(this.vTarget) && this.v !== 0) this.v = Math.sign(this.vTarget) * dv;
-    }
-    this.x = Math.max(0, Math.min(X_S2, this.x + this.v * dt));
-
-    // Siły w kontaktach pręt–popychacz
-    const r = this.x - X_CONTACT;
+  // ───────────── mechanika (sim_hal.h) ─────────────
+  private springForce(): number {
     let F = 0;
-    for (const p of this.pushers) {
-      if (!p.present) continue;
-      const seat = p.latched ? P_LATCH : 0;
-      const delta = r - seat;
-      if (delta <= 0) {
-        if (!p.latched) p.p = 0;
-        continue;
+    for (const s of this.springs) {
+      if (!s.present) continue;
+      if (s.latched) {
+        if (this.x > XC) F += K_CONTACT * (this.x - XC);
+      } else if (this.x > X0) {
+        F += s.scale * (46.19 + 4.267 * Math.min(this.x - X0, STROKE));
+        if (this.x > XC) F += K_CONTACT * (this.x - XC);
       }
-      const fSeat = PRE + KS * seat;
-      let f: number;
-      if (K_CONTACT * delta <= fSeat) {
-        f = K_CONTACT * delta;
-        p.p = seat;
+    }
+    return F;
+  }
+
+  private physics() {
+    this.ms += 1;
+    const dt = 0.001;
+    const vt = this.enabled ? this.vcmd : 0;
+    const dv = FW.kAccel * dt;
+    this.v = Math.abs(vt - this.v) <= dv ? vt : this.v + (vt > this.v ? dv : -dv);
+    this.x += this.v * dt;
+    this.pc += this.v * dt;
+    this.x = Math.min(XC + 2, Math.max(0, this.x)); // opory mechaniczne: silnik gubi kroki, licznik biegnie dalej
+    for (const s of this.springs) if (s.present && !s.latched && s.hookOk && this.v > 0 && this.x >= XC - 0.02) s.latched = true;
+
+    const o = this.out;
+    const p = this.prev;
+    const t = this.ms;
+    if (o.y1 !== p.y1) {
+      this.tY1 = t;
+      if (!o.y1 && (this.x > 1 || this.springForce() > 20)) this.unsafe.unclamp++;
+    }
+    this.s4 = o.y1 ? this.s4 || t - this.tY1 >= 2000 : this.s4 && t - this.tY1 < 1000;
+    if (o.y2i !== p.y2i || o.y2r !== p.y2r) this.tY2 = t;
+    const s5was = this.s5;
+    if (o.y2i && t - this.tY2 >= 1500) this.s5 = true;
+    if (o.y2r && t - this.tY2 >= 1500) this.s5 = false;
+    const latched = this.latchedHooks > 0;
+    const unsupported = this.x < XC - 0.5;
+    if (s5was && !this.s5 && latched && unsupported) this.unsafe.pin++;
+    if (!this.s5 && latched && this.v < 0 && unsupported) this.unsafe.move++;
+    if (o.y3 && !p.y3) {
+      this.y3Pulses++;
+      if (latched && (unsupported || !this.s6 || this.s5)) this.unsafe.y3++;
+      if (!this.s5 && this.s6) {
+        if (latched && unsupported) this.unsafe.arrows++;
+        for (const s of this.springs) if (s.releaseOk) s.latched = false;
+      }
+    }
+    this.prev = { ...o };
+  }
+
+  // ───────────── StationHal ─────────────
+  millis() {
+    return this.ms - this.bootMs;
+  }
+  inputs(): Inputs {
+    return {
+      s1: this.x <= 0.2,
+      s2: this.s2Ok && this.x >= XC + 0.05,
+      s3: this.s3,
+      s4: this.s4,
+      s5: this.s5,
+      s6: this.s6,
+      start: this.startBtn,
+      stop: this.stopBtn,
+    };
+  }
+  forceSample(): number | null {
+    if (!this.calibrated || !this.sensorOk || this.ms < this.tNextSample) return null;
+    this.tNextSample = this.ms + 1000 / 320;
+    return this.springForce() + this.forceOffset + (this.cfg.noiseN > 0 ? this.rng.gauss(this.cfg.noiseN) : 0);
+  }
+  motorEnable(on: boolean) {
+    this.enabled = on;
+  }
+  motorRun(mmPerS: number) {
+    this.vcmd = mmPerS;
+  }
+  motorStop() {
+    this.vcmd = 0;
+    this.v = 0;
+  }
+  positionMm() {
+    return this.pc;
+  }
+  setPositionMm(mm: number) {
+    this.pc = mm;
+  }
+  y1(clamp: boolean) {
+    this.out.y1 = clamp;
+  }
+  y2Insert(on: boolean) {
+    this.out.y2i = on;
+  }
+  y2Retract(on: boolean) {
+    this.out.y2r = on;
+  }
+  y3(on: boolean) {
+    this.out.y3 = on;
+  }
+  log(msg: string) {
+    const m = /^FAULT (\w+)/.exec(msg);
+    if (m) this.faultsSeen.push(m[1]);
+    this.lines.push(msg);
+  }
+
+  // ───────────── terminal (main.cpp) ─────────────
+  command(raw: string) {
+    if (this.offUntil !== null) return; // sterownik bez zasilania
+    const c = this.core;
+    const cmd = raw.trim();
+    if (cmd === 'START') c.cmdStart();
+    else if (cmd === 'DISCHARGE') c.cmdDischarge();
+    else if (cmd === 'RESET') c.cmdReset();
+    else if (cmd === 'LOG') this.logOn = !this.logOn;
+    else if (cmd === 'ZERO' || cmd.startsWith('CAL ')) {
+      if (c.state !== 'IDLE' && c.state !== 'FAULT') this.log('ODRZUCONO: plyta w ruchu');
+      else if (cmd === 'ZERO') {
+        if (!this.sensorOk) this.log('BLAD: brak probek czujnika');
+        else {
+          this.zeroed = true;
+          this.log(`kForceZeroCounts=${(84210 + this.rng.gauss(4)).toFixed(1)}`);
+        }
       } else {
-        p.p = (K_CONTACT * r - PRE) / (K_CONTACT + KS);
-        f = K_CONTACT * (r - p.p);
+        const n = parseFloat(cmd.slice(4));
+        if (!(n > 0) || !this.sensorOk || !(this.zeroed || this.calibrated)) this.log('BLAD: kalibracja odrzucona');
+        else {
+          this.calibrated = true;
+          this.log(`kForceNPerCount=${(0.00023842 + this.rng.gauss(2e-8)).toFixed(8)}`);
+        }
       }
-      F += f;
-      // Zatrzaśnięcie zaczepu po osiągnięciu położenia zaczepu
-      if (!p.latched && p.p >= P_LATCH && this.stage === 4 && p.latchTriedIn !== this.attempts) {
-        p.latchTriedIn = this.attempts;
-        p.latchAttempts++;
-        const ok = p.fault === 'ok' || (p.fault === 'transient' && p.latchAttempts > 1);
-        if (ok) p.latched = true;
-      }
-    }
-    this.Ftrue = F;
-
-    // Czujnik siły
-    this.newSample = false;
-    if (this.simMs - this.lastSampleMs >= SENSOR_PERIOD_MS) {
-      if (this.sensorMode === 'ok') {
-        this.lastSample = this.Ftrue + this.rng.gauss(this.cfg.noiseN);
-        this.lastSampleMs = this.simMs;
-        this.newSample = true;
-      } else if (this.sensorMode === 'saturated') {
-        this.lastSample = 2047;
-        this.lastSampleMs = this.simMs;
-        this.newSample = true;
-      }
-      if (this.newSample && this.lastSample !== null) {
-        this.sampleBuf.push(this.lastSample - this.tare);
-        if (this.sampleBuf.length > 8) this.sampleBuf.shift();
-      }
+    } else if (cmd === 'STATUS') {
+      this.log(`${c.state} ${c.fault} armed=${c.armed ? 1 : 0} latched=${c.latched ? 1 : 0} x=${c.positionMm.toFixed(2)} F=${c.forceN.toFixed(1)}`);
+      if (this.cfg.ioLines) this.log(this.ioLine());
     }
   }
 
-  /** Jeden krok symulacji (pętla sterowania co 1 ms). */
+  private ioLine(): string {
+    const i = this.inputs();
+    const b = (v: boolean) => (v ? '1' : '0');
+    const o = this.out;
+    const S = [i.s1, i.s2, i.s3, i.s4, i.s5, i.s6, i.stop, i.start].map(b).join('');
+    // Y1B jest wzbudzone zawsze, gdy nie działa zacisk (Stm32Hal::y1)
+    const Y = [o.y1, !o.y1, o.y2i, o.y2r, o.y3].map(b).join('');
+    return `IO S=${S} Y=${Y} M=${b(this.v !== 0)}`;
+  }
+
   step() {
-    this.simMs += 1;
-    this.physics(1);
-    this.control();
-    if (this.simMs >= this.nextLogMs) {
-      this.nextLogMs = this.simMs + STATION_LOG_PERIOD_MS;
-      const F = this.Fmeas;
-      this.emitIo();
-      this.emit(`${this.tMs}, ${this.stage}, ${this.x.toFixed(2)}, ${F === null ? 'nan' : F.toFixed(1)}`);
+    this.physics();
+    if (this.offUntil !== null) {
+      if (this.ms < this.offUntil) return;
+      this.offUntil = null;
+      this.core = this.boot();
+    }
+    this.core.update();
+    if (this.core.state !== this.lastState) {
+      this.lastState = this.core.state;
+      this.stateSince = this.ms;
+    }
+    if (!this.logOn) return;
+    const now = this.millis();
+    if (this.cfg.ioLines) {
+      const io = this.ioLine();
+      if (io !== this.lastIo || now - this.tIo >= IO_PERIOD_MS) {
+        this.lastIo = io;
+        this.tIo = now;
+        this.lines.push(io);
+      }
+    }
+    if (now - this.tLog >= LOG_PERIOD_MS) {
+      this.tLog = now;
+      this.lines.push(`${now},${this.core.state},${this.core.positionMm.toFixed(2)},${this.core.forceN.toFixed(1)}`);
     }
   }
 
-  /** Przesuwa czas symulacji o `ms` i zwraca wygenerowane wiersze. */
-  advance(ms: number, onStep?: (sim: StationSim) => void): string[] {
+  advance(ms: number, onStep?: () => void): string[] {
     const n = Math.max(0, Math.round(ms));
     for (let i = 0; i < n; i++) {
       this.step();
-      onStep?.(this);
+      onStep?.();
     }
     return this.drain();
   }
@@ -627,18 +363,4 @@ export class StationSim {
     this.lines = [];
     return out;
   }
-
-  /** Wiersz powitalny po otwarciu portu (firmware wysyła nagłówek LOG). */
-  hello(): string[] {
-    this.emit('t, stan, x, F');
-    this.emitIo(true);
-    return this.drain();
-  }
-
-  /** Położenie płyty względem oparcia [mm] (dla scenariuszy). */
-  get strokeFromContact(): number {
-    return this.x - X_CONTACT;
-  }
 }
-
-export const STATION_SIM_GEOMETRY = { X_CONTACT, X_S2, P_LATCH, K_CONTACT, KS, PRE } as const;

@@ -1,120 +1,141 @@
 import { describe, expect, it } from 'vitest';
-import { parseStationLine } from '../src/protocol/stationFrames';
-import { StationModel } from '../src/domain/stationModel';
 import type { StationCycle } from '../src/domain/stationAnalysis';
-import { checkOutcome, isSettled, ScenarioDriver, STATION_SCENARIOS } from '../src/sim/stationScenarios';
-import type { StationScenario } from '../src/sim/stationScenarios';
+import { StationModel } from '../src/domain/stationModel';
+import { StationPolicy } from '../src/domain/stationPolicy';
+import { parseStationLine } from '../src/protocol/stationFrames';
+import { checkOutcome, isSettled, ScenarioDriver, STATION_SCENARIOS, scenarioById } from '../src/sim/stationScenarios';
+import { cycleResultLabel } from '../src/store/trials';
 
-/** Przebieg scenariusza: wiersze symulatora → parser → model stacji; operator działa na obserwacji z wierszy. */
-function run(s: StationScenario, maxMs = 600_000) {
-  const drv = new ScenarioDriver(s);
+/**
+ * Pełna ścieżka aplikacji: symulator → wiersze tekstowe → parser → model. LOG i STATUS wysyła
+ * StationPolicy, a operator działa wyłącznie na obserwacji z odebranych wierszy.
+ */
+function run(id: string, ioLines: boolean) {
+  const sc = scenarioById(id)!;
+  const drv = new ScenarioDriver(sc, { ioLines });
   const model = new StationModel();
+  const policy = new StationPolicy(0);
   const cycles: StationCycle[] = [];
-  const feed = (lines: string[]) => {
-    for (const l of lines) {
-      const r = model.consume(parseStationLine(l));
-      cycles.push(...r.closedCycles);
-    }
-  };
-  feed(drv.sim.hello());
-  feed(drv.advance(1000));
-  model.resetCounters();
+  const auto: string[] = [];
+  const notices: string[] = [];
   let step = 0;
-  const commandsAt: number[] = [];
+  let changesAtStep = 0;
   let settled = false;
-  for (let t = 0; t < maxMs; t += 20) {
-    feed(drv.advance(20));
+  for (let t = 0; t < 900_000 && !settled; t += 20) {
+    const doorWasClosed = drv.sim.s6;
+    for (const l of drv.advance(20)) {
+      const r = model.consume(parseStationLine(l));
+      if (r.row) policy.noteRow(t);
+      if (r.closedCycle) cycles.push(r.closedCycle);
+      if (r.notice) notices.push(r.notice);
+    }
+    for (const c of policy.poll(t, model.needStatus, model.stateChanges)) {
+      auto.push(c);
+      drv.sim.command(c);
+    }
     const o = model.observation();
-    if (step < s.operator.length && s.operator[step].when(o)) {
-      feed([]);
-      drv.sim.command(s.operator[step].command);
-      commandsAt.push(drv.sim.elapsedMs);
+    const op = sc.operator[step];
+    if (op && model.stateChanges >= changesAtStep && op.when(o) && (op.command !== 'RESET' || doorWasClosed)) {
+      drv.sim.command(op.command === 'CAL' ? 'CAL 100.0' : op.command);
+      // ZERO i CAL nie zmieniają stanu sterownika
+      changesAtStep = model.stateChanges + (op.command === 'ZERO' || op.command === 'CAL' ? 0 : 1);
       step++;
-      continue;
     }
-    if (isSettled(step === s.operator.length, o) && (o.stage === 0 || o.stage === 6 || o.alarmsSeen.length > 0)) {
-      settled = true;
-      feed(drv.advance(3000)); // czas na zamknięcie rekordu cyklu
-      break;
-    }
+    settled = step === sc.operator.length && model.stateChanges >= changesAtStep && isSettled(o) && o.stillMs > 3000;
   }
-  return { drv, model, cycles, settled, commandsAt };
+  return { sc, drv, model, cycles, settled, auto, notices };
 }
 
-describe('scenariusze stacji T1–T7 (pełna ścieżka: symulator → parser → model)', () => {
+describe('scenariusze stacji przez parser i model', () => {
   for (const s of STATION_SCENARIOS) {
-    it(`${s.id} ${s.name}: oczekiwany stan końcowy i alarmy`, () => {
-      const { drv, model, settled } = run(s);
-      expect(settled, 'scenariusz nie osiągnął stanu ustalonego').toBe(true);
-      const checks = checkOutcome(s.expected, model.observation());
-      for (const c of checks) expect(c.ok, `${c.label}: oczekiwano ${c.expected}, jest ${c.observed}`).toBe(true);
-      expect(drv.sim.latchedCount).toBe(s.expected.latched);
-    });
+    for (const io of [true, false]) {
+      it(`${s.id} ${s.name}${io ? '' : ' (firmware bez wierszy IO)'}`, () => {
+        const { drv, model, settled } = run(s.id, io);
+        expect(settled, `nie osiągnięto stanu ustalonego: ${JSON.stringify(model.observation())}`).toBe(true);
+        for (const c of checkOutcome(s.expected, model.observation())) {
+          if (!io && c.label === 'Impulsy Y3') expect(c.ok).toBeNull();
+          else expect(c.ok, `${c.label}: oczekiwano ${c.expected}, jest ${c.observed}`).toBe(true);
+        }
+        expect(drv.sim.safe).toBe(true);
+      });
+    }
   }
 
-  it('T1: nachylenie ok. 25,6 N/mm, siła resztkowa < 20 N, cykl ok. 63 s', () => {
-    const { cycles, commandsAt } = run(STATION_SCENARIOS.find((x) => x.id === 'T1')!);
-    const c = cycles.find((x) => x.kind === 'uzbrojenie')!;
-    expect(c.armed).toBe(true);
-    expect(c.attempts).toHaveLength(1);
-    const a = c.attempts[0];
-    expect(a.fit!.slope).toBeGreaterThan(25.6 * 0.99);
-    expect(a.fit!.slope).toBeLessThan(25.6 * 1.01);
-    expect(a.peakF!).toBeGreaterThan(1386 * 0.98);
-    expect(a.peakF!).toBeLessThan(1386 * 1.03);
-    expect(Math.abs(a.residualF!)).toBeLessThan(20);
-    const startT = commandsAt[0] / 1000;
-    const cycleS = c.endT! - c.startT;
-    expect(startT).toBeGreaterThan(0);
-    // cykl od START do płyty w S1 (bez czasu ustalania rekordu)
-    expect(cycleS - 2).toBeGreaterThan(60);
-    expect(cycleS - 2).toBeLessThan(66);
-  });
-
-  it('T2: nachylenie ok. 21,3 N/mm wykryte w etapie 4', () => {
-    const { cycles, model } = run(STATION_SCENARIOS.find((x) => x.id === 'T2')!);
+  it('T1: wyniki dopasowania i czas cyklu zgodne z pracą', () => {
+    const { cycles } = run('T1', true);
+    expect(cycles).toHaveLength(1);
     const c = cycles[0];
-    expect(c.attempts[0].fit!.slope).toBeGreaterThan(21.3 * 0.98);
-    expect(c.attempts[0].fit!.slope).toBeLessThan(21.3 * 1.02);
-    expect(c.attempts[0].slopeOk).toBe(false);
-    expect(model.alarms.map((a) => a.code)).toEqual(['SPRING_SLOPE']);
-    const alarmT = model.alarms[0].t!;
-    expect(alarmT - c.startT).toBeGreaterThan(24);
-    expect(alarmT - c.startT).toBeLessThan(31);
+    const a = c.attempts[0];
+    expect(cycleResultLabel(c)).toBe('UZBROJONA');
+    expect(a.fit!.slope).toBeCloseTo(25.6, 1);
+    expect(Math.abs(a.peakF! - 1380)).toBeLessThan(6);
+    expect(Math.abs(a.residualF!)).toBeLessThan(2);
+    expect(Math.abs(c.endT! - c.startT - 63)).toBeLessThan(0.5);
+    expect(c.stagesVisited).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(c.partial).toBe(false);
   });
 
-  it('T3: siła resztkowa ok. 210 N po 1. próbie, 2 próby, rozładowanie', () => {
-    const { cycles } = run(STATION_SCENARIOS.find((x) => x.id === 'T3')!);
+  it('T2: przerwanie w etapie 9, nachylenie ok. 21,3 N/mm', () => {
+    const { cycles } = run('T2', true);
+    const c = cycles[0];
+    expect(c.stagesVisited).toEqual([1, 2, 3, 4, 9]);
+    expect(c.alarms.map((a) => a.code)).toEqual(['SPRING_SLOPE']);
+    expect(Math.abs(c.attempts[0].fit!.slope - 21.33)).toBeLessThan(0.3);
+    expect(c.attempts[0].slopeOk).toBe(false);
+    expect(cycleResultLabel(c)).toBe('PRZERWANE, SPRĘŻYNY ZWOLNIONE');
+  });
+
+  it('T3: druga próba z nachyleniem jednej sprężyny, potem rozładowanie', () => {
+    const { cycles } = run('T3', true);
     const c = cycles[0];
     expect(c.attempts).toHaveLength(2);
-    expect(c.attempts[0].residualF!).toBeGreaterThan(195);
-    expect(c.attempts[0].residualF!).toBeLessThan(225);
-    expect(c.attempts[1].expectedSource).toBe('szacunek z siły resztkowej');
+    expect(Math.abs(c.attempts[0].residualF! - 210)).toBeLessThan(5);
+    expect(c.attempts[1].expectedSlope).toBeCloseTo(25.6 / 6, 6);
     expect(c.attempts[1].slopeOk).toBe(true);
-    expect(c.stagesVisited).toContain(7);
-    expect(c.stagesVisited).toContain(8);
+    expect(c.stagesVisited).toEqual([1, 2, 3, 4, 5, 7, 8]);
     expect(c.y3Pulses).toBe(1);
+    expect(cycleResultLabel(c)).toBe('NIEUDANE, ROZŁADOWANA');
   });
 
-  it('T7: rekord rozładowania z jednym impulsem Y3', () => {
-    const { cycles } = run(STATION_SCENARIOS.find((x) => x.id === 'T7')!);
-    const d = cycles.find((x) => x.kind === 'rozładowanie')!;
-    expect(d).toBeTruthy();
-    expect(d.y3Pulses).toBe(1);
-    expect(d.alarms).toHaveLength(0);
-    expect(d.finalStage).toBe(0);
+  it('T9: alarm RELEASE_FAILED zapisany w rekordzie rozładowania z ostrzeżeniem o zaczepach', () => {
+    const { cycles, model } = run('T9', true);
+    expect(cycles.map((c) => c.kind)).toEqual(['uzbrojenie', 'rozładowanie', 'rozładowanie']);
+    const failed = cycles[1];
+    expect(failed.alarms.map((a) => a.code)).toEqual(['RELEASE_FAILED']);
+    expect(failed.latchedWarning).toBe(true);
+    expect(failed.y3Pulses).toBe(2);
+    expect(cycleResultLabel(failed)).toBe('ROZŁADOWANIE PRZERWANE');
+    expect(cycleResultLabel(cycles[2])).toBe('ROZŁADOWANA');
+    expect(model.activeAlarm).toBeNull();
   });
 
-  it('bez rozszerzeń firmware (tylko LOG i alarm w tekście) parser przyjmuje wiersze, a lampki nie mają danych', () => {
-    const drv = new ScenarioDriver(STATION_SCENARIOS[1], { extensions: false });
-    const model = new StationModel();
-    const feed = (ls: string[]) => ls.forEach((l) => model.consume(parseStationLine(l)));
-    feed(drv.sim.hello());
-    feed(drv.advance(500));
-    drv.sim.command('START');
-    for (let i = 0; i < 2000; i++) feed(drv.advance(20));
-    expect(model.lastRow).not.toBeNull();
-    expect(model.io.S1).toBeUndefined();
-    expect(model.alarms.map((a) => a.code)).toContain('SPRING_SLOPE');
+  it('T14: zanik zasilania zamyka rekord jako niezakończony, a LOG jest włączany ponownie', () => {
+    const { cycles, auto } = run('T14', true);
+    expect(cycles.map(cycleResultLabel)).toEqual(['NIEZAKOŃCZONE']);
+    expect(cycles[0].partial).toBe(true);
+    expect(auto.filter((c) => c === 'LOG').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('K: stałe kalibracji są odczytane z odpowiedzi ZERO i CAL', () => {
+    const { model, notices } = run('K', false);
+    expect(notices[0]).toMatch(/^BRAK KALIBRACJI/);
+    expect(Number(model.calib.kForceZeroCounts)).toBeGreaterThan(0);
+    expect(model.calib.kForceNPerCount).toMatch(/^0\.000\d{5}$/);
+  });
+});
+
+describe('StationPolicy', () => {
+  it('nie wysyła LOG, gdy wiersze przychodzą, i nie przekracza limitu prób', () => {
+    const p = new StationPolicy(0);
+    p.noteRow(500);
+    expect(p.poll(1200, false, 0)).toEqual([]);
+    expect(p.poll(2400, false, 0)).toEqual([]); // przerwa krótsza niż LOG_LOST_WAIT_MS (np. ZERO)
+    expect(p.poll(2600, false, 0)).toEqual(['LOG']);
+    expect(p.poll(2700, false, 0)).toEqual([]);
+    const q = new StationPolicy(0);
+    let n = 0;
+    for (let t = 0; t < 60_000; t += 100) n += q.poll(t, false, 0).length;
+    expect(n).toBe(3);
+    expect(q.logFailed).toBe(true);
   });
 });

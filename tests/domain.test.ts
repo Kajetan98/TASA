@@ -110,7 +110,8 @@ describe('analiza naciągu', () => {
     expect(at.slopeDevPct!).toBeCloseTo((21.33 / 25.6 - 1) * 100, 4);
     expect(at.slopeOk).toBe(false);
     expect(at.stroke!).toBeCloseTo(43.32, 2);
-    expect(at.peakF!).toBeCloseTo(277 + 21.33 * 43.32, 1);
+    // średnia z 5 wierszy: środek przesunięty o 2 wiersze (0,12 mm)
+    expect(at.peakF!).toBeCloseTo(277 + 21.33 * (43.32 - 0.12), 1);
   });
 
   it('oczekiwane nachylenie w ponowionej próbie wynika z siły resztkowej', () => {

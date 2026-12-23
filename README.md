@@ -5,7 +5,7 @@ Aplikacja webowa do monitorowania stanu, działania i aktywacji kotwicy TASA (Te
 Dwa źródła danych:
 
 - moduł pomiarowy kotwicy (STM32, IMU, 12 czujników Halla, czujnik tarczy) połączony przez Bluetooth LE z XIAO ESP32-S3,
-- sterownik stacji uzbrajania (STM32 Nucleo-F446RE) przez USB-serial, w istniejącym formacie `t, stan, x, F`.
+- sterownik stacji uzbrajania (STM32 Nucleo-L476RG) przez USB-serial, w formacie wierszy programu sterownika.
 
 Aplikacja jest statyczną stroną (Vite + React + TypeScript) bez serwera. Rekordy prób są przechowywane w przeglądarce (IndexedDB).
 
@@ -63,31 +63,40 @@ Sprzęt jeszcze nie działa, więc każde źródło można połączyć z symulat
 
 1. W panelu "Stan kotwicy" kliknij "Połącz z symulatorem" (moduł kotwicy), w panelu "Stacja uzbrajania" tak samo (sterownik stacji). Nagłówek pokazuje oznaczenie "Symulacja".
 2. W panelu "Połączenia" ustaw tempo czasu symulacji (1×, 5×, 20×, 50×). Pełny cykl uzbrajania trwa ok. 63 s czasu symulacji.
-3. Stacja: wybierz scenariusz T1–T7 w ramce "Scenariusz symulacji" i wykonaj kroki operatora (START, RESET, DISCHARGE) przyciskami w panelu poleceń. Zdarzenia środowiska (otwarcie osłony, usterka czujnika) wykonuje symulator. Po zatrzymaniu płyty ramka pokazuje porównanie wyniku z oczekiwanym.
+3. Stacja: wybierz scenariusz T1–T14 lub K w ramce "Scenariusz symulacji" i wykonaj kroki operatora (START, RESET, DISCHARGE, ZERO, CAL) przyciskami w panelu poleceń. Zdarzenia środowiska (otwarcie osłony, usterka czujnika) wykonuje symulator. Po zatrzymaniu płyty ramka pokazuje porównanie wyniku z oczekiwanym.
 4. Kotwica: w panelu "Aktywacja" ustaw parametry zrzutu (wysokość, rozrzut zadany, opóźnienie kontakt → tarcza, czas skoku, przechył, zablokowany popychacz) i kliknij "Zrzut". Po zrzucie kotwicę trzeba ponownie uzbroić przyciskiem "Uzbrój kotwicę ponownie".
 5. Test utraty łączności: w panelu "Połączenia" zaznacz "Przerwij łącze". Po 500 ms bez ramki pojawia się komunikat, a przyciski poleceń stacji są zablokowane.
 
 | Scenariusz | Opis | Oczekiwany wynik |
 |---|---|---|
-| T1 | uzbrajanie bez usterek | etap 6, brak alarmu, nachylenie ok. 25,6 N/mm, siła resztkowa < 20 N |
-| T2 | brak jednej sprężyny | alarm SPRING_SLOPE (nachylenie ok. 21,3 N/mm), płyta w S1 |
-| T3 | trwale niezatrzaśnięty zaczep | siła resztkowa ok. 210 N, 2 próby, rozładowanie jednym impulsem Y3, alarm ARM_FAILED |
+| T1 | uzbrajanie bez usterek | `IDLE`, uzbrojona, nachylenie 25,6 N/mm, siła resztkowa < 20 N |
+| T2 | brak jednej sprężyny | przerwanie w etapie 4, etap 9, `SPRING_SLOPE` |
+| T3 | trwale niezatrzaśnięty zaczep | 2 próby, rozładowanie, `ARM_FAILED` |
 | T4 | przejściowa usterka zaczepu | uzbrojona w 2. próbie |
-| T5 | otwarcie osłony w trakcie naciągu | alarm DOOR, napęd zatrzymany, RESET prowadzi do bazowania |
-| T6 | utrata czujnika siły i przeciążenie | alarmy SENSOR i OVERLOAD, napęd zatrzymany |
-| T7 | rozładowanie na rozkaz | jeden impuls Y3, etap 0, brak alarmu |
+| T5 | otwarcie osłony w trakcie naciągu | `DOOR`, po RESET bazowanie |
+| T6a, T6b | utrata czujnika siły; przeciążenie | `SENSOR`; `OVERLOAD` |
+| T7 | rozładowanie na rozkaz (B11) | jeden impuls Y3, `IDLE`, brak alarmu |
+| T8 | siła szczytowa poza tolerancją | rozładowanie, `SPRING_FORCE` |
+| T9 | zaczep nie zwalnia sprężyny | `RELEASE_FAILED` po 2 impulsach Y3, po RESET ponowne rozładowanie |
+| T10 | otwarcie osłony po uzbrojeniu | `DOOR`, po RESET nadal uzbrojona |
+| T11 | przytrzymany przycisk START | jeden cykl, brak samoczynnego powtórzenia |
+| T12 | awaria krańcówki S2 | `BAD_STROKE`, po RESET zgłoszone napięte sprężyny |
+| T13 | utrata czujnika siły przed Y3 | `SENSOR`, brak impulsu Y3 |
+| T14 | zanik zasilania w trakcie naciągu | wolne cofnięcie do S1, `IDLE` |
+| K | pierwsze uruchomienie z kalibracją | `SENSOR`, po ZERO, CAL i RESET `IDLE` |
 
-Scenariusze pochodzą z Tab. 33 pracy. Parametry modelu symulatora (opóźnienia siłowników, położenie S2 względem oparcia, droga kontroli nachylenia, szczyt przyspieszenia przy kontakcie) są założeniami symulatora i są opisane w `src/sim/`.
+Scenariusze T1–T14 pochodzą z testów programu sterownika (`test/run_tests.cpp`; T0 dotyczy generatora impulsów i nie ma odpowiednika w aplikacji). Symulator stacji jest przeniesieniem tego programu i jego modelu mechaniki, a testy porównują go z wersją w C++. Parametry symulatora kotwicy (szczyt przyspieszenia, czas impulsu) są założeniami opisanymi w `src/sim/anchorSim.ts`.
 
 ## Podłączenie stacji uzbrajania przez USB
 
-1. Podłącz Nucleo-F446RE kablem USB (port ST-LINK). Płytka udostępnia wirtualny port szeregowy.
+1. Podłącz Nucleo-L476RG kablem USB (port ST-LINK). Płytka udostępnia wirtualny port szeregowy.
 2. Na Linuksie użytkownik musi mieć prawo dostępu do portu (zwykle grupa `dialout`).
 3. W panelu "Połączenia" wybierz "USB (Web Serial)" dla sterownika stacji i kliknij "Połącz", a następnie wskaż port w oknie przeglądarki.
-4. Prędkość portu: 115200 b/s (do potwierdzenia, `STATION_SERIAL_BAUD` w `src/config/tasa.ts`).
-5. Sterownik powinien pracować w trybie LOG i wysyłać wiersz co 20 ms. Brak wiersza dłużej niż 500 ms blokuje przyciski poleceń.
+4. Prędkość portu wynosi 115200 b/s. Po połączeniu aplikacja sama włącza tryb LOG (wiersz co 20 ms), bo po starcie sterownika jest on wyłączony. Brak wiersza dłużej niż 500 ms blokuje przyciski poleceń.
+5. Przy pierwszym uruchomieniu sterownik zgłasza `SENSOR`, bo czujnik siły nie jest skalibrowany. Wyślij ZERO przy nieobciążonym czujniku, CAL przy znanej sile, a potem RESET. Stałe kalibracji pokazane w panelu poleceń wpisz do `src/config.h` programu sterownika.
+6. Lampki S1–S6 i wyjść działają po uzupełnieniu `main.cpp` opisanym w [docs/protokol.md](docs/protokol.md), B.5. Bez niego pokazują "brak".
 
-Aplikacja wysyła wyłącznie polecenia z listy sterownika: `START`, `DISCHARGE`, `RESET`, `STATUS`, `ZERO`, `CAL <siła>`. START i DISCHARGE wymagają potwierdzenia w oknie z bieżącym stanem S3–S6. Blokady (osłona S6, STOP, przekaźnik K1, warunki zwolnienia Y3) realizują sterownik i sprzęt; aplikacja nie ma poleceń omijających blokady ani trybu sterowania wyjściami.
+Aplikacja wysyła wyłącznie polecenia z listy sterownika: `START`, `DISCHARGE`, `RESET`, `STATUS`, `ZERO`, `CAL <siła>`, `LOG`. START i DISCHARGE wymagają potwierdzenia w oknie z bieżącym stanem S3–S6. Blokady (osłona S6, STOP, przekaźnik K1, warunki zwolnienia Y3) realizują sterownik i sprzęt; aplikacja nie ma poleceń omijających blokady ani trybu sterowania wyjściami.
 
 ## Podłączenie modułu kotwicy przez Bluetooth
 
@@ -106,20 +115,19 @@ Moduł kotwicy wysyła jeden obiekt JSON w linii. Znaczniki czasu `t_us` nadaje 
 {"type":"window","seq":1201,"t_us":21500000,"id":7,"ch":"az","t0_us":20795120,"dt_us":100,"n":2000,"i":0,"v":[1.01,0.99]}
 ```
 
-Sterownik stacji wysyła istniejące wiersze LOG bez zmian w firmware:
+Sterownik stacji wysyła wiersze LOG z nazwą stanu, odpowiedź na STATUS i alarmy:
 
 ```
-t, stan, x, F
-12340, 4, 201.35, 512.7
+12340,COCK,201.35,512.7
+IDLE NONE armed=1 latched=1 x=0.00 F=0.3
+FAULT RELEASE_FAILED (zaczepy moga byc zatrzasniete)
 ```
-
-Wiersze dodatkowe są opcjonalne: `IO S1=1 ... Y3=0` (lampki), `STATUS stan=6 ... alarm=NONE`, `ALARM <KOD>`, `OK/ERR <polecenie>`. Kod alarmu jest rozpoznawany w dowolnym wierszu tekstowym. Bez wierszy IO lampki pokazują "brak", a aplikacja nie odtwarza stanu wejść z numeru etapu.
 
 ## Panele
 
 - Stan kotwicy: stan logiczny (ROZBROJONA, UZBROJONA, UZBROJONA Z ZAWLECZKĄ, WYZWOLONA, NIEPEŁNE WYZWOLENIE oraz BRAK DANYCH i NIEOKREŚLONY), widok z góry z 6 rurami i 12 czujnikami Halla, przyspieszenie osiowe na żywo, przechył z alarmem przy 28,8°, akumulator, RSSI, wiek ostatniej ramki.
 - Aktywacja: automatyczna rejestracja po obrocie tarczy (okno ramek przed i po zdarzeniu oraz okno szybkie z modułu), oś czasu kontakt → tarcza → START/KONIEC P1–P6, opóźnienie kontakt → tarcza, rozrzut max−min, odchylenie standardowe, czasy skoku i prędkości, oznaczenie popychaczy bez KONIEC.
-- Stacja uzbrajania: diagram GRAFCET 0–8 z etapem aktywnym, wykres F(x) z charakterystyką oczekiwaną, pasem ±10% i liniami 20 N i 1600 N, lampki S1–S6, STOP, START, M1, Y1–Y3, lista alarmów z opisem po polsku, polecenia.
+- Stacja uzbrajania: diagram GRAFCET 0–9 z etapem aktywnym oraz bazowaniem, zwolnieniem szczęk i alarmem, stan kotwicy z STATUS (uzbrojona, napięte sprężyny), wykres F(x) z charakterystyką oczekiwaną, pasem ±10% i liniami 20 N i 1600 N, lampki S1–S6, STOP, START, M1, Y1A–Y3, stałe kalibracji, lista alarmów z opisem po polsku, polecenia.
 - Rejestr prób: rekord każdego cyklu uzbrajania, rozładowania i zrzutu z parametrami (badanie, wysokość, uwagi) i wynikami; eksport CSV i JSON.
 - Połączenia: wybór transportu dla każdego źródła, ustawienia symulacji.
 
@@ -134,11 +142,9 @@ W repozytorium nie ma pliku `Karta_Pomiarowa_Tensinigryt.xlsx`, więc kolumny po
 
 ## Konfiguracja
 
-Wszystkie stałe sprzętowe i progi są w `src/config/tasa.ts`. Wartości niepodane w pracy mają komentarz "do potwierdzenia", m.in.:
+Wszystkie stałe sprzętowe i progi są w `src/config/tasa.ts`, a parametry programu sterownika używane przez symulator w `src/sim/firmwareConfig.ts`. Wartości niepodane w pracy mają komentarz "do potwierdzenia", m.in.:
 
-- prędkości portów szeregowych i zakończenie linii poleceń,
-- jednostka pola `t` w wierszu LOG (domyślnie wykrywana automatycznie: ms lub s),
-- format polecenia `CAL`,
+- prędkość portu szeregowego modułu kotwicy,
 - częstotliwość telemetrii (50 Hz) i okna szybkiego (10 kHz), długości okien,
 - odległość punktów przełączania czujników Halla (nominalnie 50 mm),
 - progi akumulatora i RSSI, prefiks nazwy BLE.
@@ -150,7 +156,7 @@ docs/            protokół ramek i architektura
 src/config/      stałe sprzętowe (tasa.ts)
 src/protocol/    składanie linii, parsery ramek kotwicy i stacji
 src/transport/   Web Serial, Web Bluetooth (NUS), WebSocket, symulator
-src/sim/         symulatory stacji (T1–T7) i modułu kotwicy
+src/sim/         symulatory stacji (T1–T14) i modułu kotwicy
 src/domain/      stan kotwicy, statystyki i MNK, rejestracja zdarzenia, analiza naciągu, model stacji
 src/store/       stan aplikacji, rejestr prób (IndexedDB)
 src/export/      CSV i JSON
@@ -160,7 +166,7 @@ tests/           testy Vitest
 
 ## Testy
 
-49 testów jednostkowych obejmuje parsery (w tym niepoprawne ramki), wyznaczanie stanu kotwicy, statystyki i dopasowanie prostej MNK, składanie okien, obliczenia rozrzutu, przebieg symulatora kotwicy przez parser i rejestrator (rozrzut zgodny z zadanym z dokładnością do 0,5 µs), scenariusze T1–T7 przez pełną ścieżkę symulator → parser → model stacji oraz eksport CSV.
+91 testów obejmuje parsery (w tym niepoprawne ramki), wyznaczanie stanu kotwicy, statystyki i dopasowanie prostej MNK, obliczenia rozrzutu (zgodność z wartością zadaną w symulatorze), eksport CSV oraz stację: zgodność symulatora z programem sterownika w C++, odczyt zapisu jego terminala i scenariusze T1–T14 przez pełną ścieżkę symulator → parser → model, z wierszami IO i bez nich.
 
 ## Logotypy
 

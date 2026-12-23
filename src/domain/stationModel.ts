@@ -1,129 +1,137 @@
-import { STATION_TIME_UNIT } from '../config/tasa';
+import { stateInfo } from '../config/tasa';
 import type { IoValues, StationLine } from '../protocol/stationFrames';
-import { detectTimeUnit } from '../protocol/stationFrames';
 import type { StationObservation } from '../sim/stationScenarios';
 import type { StationAlarmEntry, StationCycle, StationRow } from './stationAnalysis';
 import { CycleRecorder } from './stationAnalysis';
 
 export interface StationConsumeResult {
-  rows: StationRow[];
-  alarms: StationAlarmEntry[];
-  closedCycles: StationCycle[];
-  text: string | null;
+  row: StationRow | null;
+  alarm: StationAlarmEntry | null;
+  closedCycle: StationCycle | null;
+  /** Odmowa, błąd lub ostrzeżenie zgłoszone przez sterownik. */
+  notice: string | null;
 }
 
+type ModelRow = StationRow & { state: string };
+
 /**
- * Stan stacji wyznaczany wyłącznie z odebranych wierszy. Nie odtwarza wejść z numeru etapu
+ * Stan stacji wyznaczany wyłącznie z odebranych wierszy. Nie odtwarza wejść z nazwy stanu
  * i nie zakłada skutków wysłanych poleceń.
  */
 export class StationModel {
-  unit: 'ms' | 's' | null = STATION_TIME_UNIT === 'auto' ? null : STATION_TIME_UNIT;
-  private pendingRaw: { t: number; stage: number; x: number; F: number | null }[] = [];
-  lastRow: StationRow | null = null;
-  io: IoValues = {};
-  ioAtT: number | null = null;
-  /** Aktywne alarmy według sterownika (STATUS alarm=, ALARM CLEAR); null = nieznane. */
-  activeAlarms: string[] | null = null;
+  lastRow: ModelRow | null = null;
+  /** Liczba zmian stanu sterownika od połączenia. */
+  stateChanges = 0;
+  /** Flagi z odpowiedzi STATUS, ważne tylko dla stanu, w którym je odczytano; null = nieznane. */
+  armed: boolean | null = null;
+  latched: boolean | null = null;
+  /** Potrzebna odpowiedź STATUS (wejście w IDLE lub FAULT). */
+  needStatus = false;
+  /** Aktywny alarm; null = brak. */
+  activeAlarm: string | null = null;
   alarms: StationAlarmEntry[] = [];
-  /** Alarmy zgłoszone od ostatniego wyzerowania liczników (np. początek scenariusza). */
-  alarmsSeen = new Set<string>();
-  y3Pulses = 0;
-  private lastY3: boolean | null = null;
-  /** Czas sterownika [s] ostatniego ruchu płyty (zmiana x). */
-  lastMoveT: number | null = null;
+  io: IoValues = {};
+  /** Impulsy Y3 od wyzerowania liczników; null, gdy sterownik nie wysyła wierszy IO. */
+  y3Pulses: number | null = null;
+  calib: { kForceZeroCounts?: string; kForceNPerCount?: string } = {};
   readonly cycles = new CycleRecorder();
-
-  /** Czas [s] wiersza LOG po przeliczeniu jednostki. */
-  private toSeconds(t: number): number {
-    return this.unit === 'ms' ? t / 1000 : t;
-  }
+  private alarmsSeen = new Set<string>();
+  private lastMoveT = 0;
 
   consume(line: StationLine): StationConsumeResult {
-    const res: StationConsumeResult = { rows: [], alarms: [], closedCycles: [], text: null };
+    const res: StationConsumeResult = { row: null, alarm: null, closedCycle: null, notice: null };
     switch (line.kind) {
-      case 'log': {
-        if (this.unit === null) {
-          this.pendingRaw.push(line);
-          const u = detectTimeUnit(this.pendingRaw.map((r) => r.t));
-          if (u === null && this.pendingRaw.length < 50) return res;
-          this.unit = u ?? 'ms';
-          for (const r of this.pendingRaw) this.addRow(r, res);
-          this.pendingRaw = [];
-        } else this.addRow(line, res);
-        return res;
-      }
+      case 'log':
+        this.addRow({ t: line.tMs / 1000, state: line.state, stage: stateInfo(line.state).stage, x: line.x, F: line.F }, res);
+        break;
+      case 'status':
+        // Odpowiedź dotyczy innego stanu niż ostatni wiersz LOG: zostanie ponowiona po zmianie stanu.
+        if (this.lastRow && this.lastRow.state !== line.state) break;
+        this.armed = line.armed;
+        this.latched = line.latched;
+        this.needStatus = false;
+        // Alarm sprzed połączenia: znany tylko z odpowiedzi STATUS.
+        if (line.fault && this.activeAlarm !== line.fault) res.alarm = this.addAlarm(line.fault, line.latched, 'alarm aktywny przy odczycie STATUS');
+        this.activeAlarm = line.fault;
+        break;
+      case 'alarm':
+        res.alarm = this.addAlarm(line.code, line.latched, line.text);
+        break;
       case 'io': {
-        this.io = { ...this.io, ...line.io };
-        this.ioAtT = this.lastRow?.t ?? null;
-        if (line.io.Y3 !== undefined) {
-          if (line.io.Y3 && this.lastY3 === false) {
-            this.y3Pulses++;
-            this.cycles.addY3Pulse();
-          }
-          if (this.lastY3 === null && line.io.Y3) {
-            this.y3Pulses++;
-            this.cycles.addY3Pulse();
-          }
-          this.lastY3 = line.io.Y3;
-        }
-        if (line.alarm !== null) {
-          const list = line.alarm === 'NONE' || line.alarm === 'BRAK' ? [] : line.alarm.split(',').filter(Boolean);
-          this.activeAlarms = list;
-        }
-        return res;
+        const rising = line.io.Y3 === true && this.io.Y3 !== true;
+        this.io = line.io;
+        this.y3Pulses = (this.y3Pulses ?? 0) + (rising ? 1 : 0);
+        this.cycles.noteY3(rising);
+        break;
       }
-      case 'alarm': {
-        for (const code of line.codes) {
-          const entry: StationAlarmEntry = { code, text: line.text, t: this.lastRow?.t ?? null, at: new Date().toISOString() };
-          this.alarms.push(entry);
-          this.alarmsSeen.add(code);
-          this.cycles.addAlarm(entry);
-          res.alarms.push(entry);
-          if (this.activeAlarms !== null && !this.activeAlarms.includes(code)) this.activeAlarms = [...this.activeAlarms, code];
-          else if (this.activeAlarms === null) this.activeAlarms = [code];
-        }
-        return res;
-      }
-      case 'alarmClear':
-        this.activeAlarms = [];
-        res.text = line.text;
-        return res;
-      case 'ack':
+      case 'calib':
+        this.calib = { ...this.calib, [line.name]: line.value };
+        break;
+      case 'notice':
+        res.notice = line.text;
+        break;
       case 'text':
-        res.text = line.text;
-        return res;
-      case 'header':
-        return res;
+        break;
     }
+    return res;
   }
 
-  private addRow(raw: { t: number; stage: number; x: number; F: number | null }, res: StationConsumeResult) {
-    const row: StationRow = { t: this.toSeconds(raw.t), stage: raw.stage, x: raw.x, F: raw.F };
-    const prev = this.lastRow;
-    if (!prev || Math.abs(row.x - prev.x) > 0.005 || this.lastMoveT === null) this.lastMoveT = row.t;
+  private addAlarm(code: string, latched: boolean, text: string): StationAlarmEntry {
+    const entry: StationAlarmEntry = { code, text, t: this.lastRow?.t ?? null, at: new Date().toISOString() };
+    this.alarms.push(entry);
+    this.alarmsSeen.add(code);
+    this.activeAlarm = code;
+    this.cycles.addAlarm(entry, latched);
+    return entry;
+  }
+
+  private addRow(row: ModelRow, res: StationConsumeResult) {
+    let prev = this.lastRow;
+    if (prev && row.t < prev.t) {
+      // Czas sterownika cofnął się: ponowne uruchomienie (zanik zasilania, watchdog).
+      res.closedCycle = this.cycles.flush();
+      this.forget();
+      prev = null;
+    }
+    if (!prev || Math.abs(row.x - prev.x) > 0.005) this.lastMoveT = row.t;
+    if (!prev || prev.state !== row.state) {
+      if (prev) this.stateChanges++;
+      this.armed = this.latched = null;
+      this.needStatus = row.state === 'IDLE' || row.state === 'FAULT';
+      if (row.state !== 'FAULT') this.activeAlarm = null;
+    }
     this.lastRow = row;
-    res.rows.push(row);
-    const closed = this.cycles.addRow(row);
-    if (closed) res.closedCycles.push(closed);
+    res.row = row;
+    res.closedCycle = this.cycles.addRow(row) ?? res.closedCycle;
   }
 
-  /** Obserwacja do oceny scenariuszy; pola bez danych mają wartość null. */
+  /** Ponowne uruchomienie sterownika: poprzedni stan przestaje być ważny, historia alarmów zostaje. */
+  private forget() {
+    this.lastRow = null;
+    this.stateChanges++;
+    this.armed = this.latched = null;
+    this.activeAlarm = null;
+    this.io = {};
+  }
+
   observation(): StationObservation {
     const r = this.lastRow;
     return {
-      stage: r ? r.stage : null,
+      state: r?.state ?? null,
+      armed: this.armed,
+      latched: this.latched,
       alarmsSeen: [...this.alarmsSeen],
       y3Pulses: this.y3Pulses,
-      atS1: this.io.S1 ?? null,
-      motorOn: this.io.M1 ?? null,
-      doorClosed: this.io.S6 ?? null,
-      stillMs: r && this.lastMoveT !== null ? (r.t - this.lastMoveT) * 1000 : 0,
+      x: r?.x ?? null,
+      stillMs: r ? (r.t - this.lastMoveT) * 1000 : 0,
     };
   }
 
-  /** Zerowanie liczników obserwacji (początek scenariusza). */
-  resetCounters(): void {
+  /** Początek scenariusza: nowe liczniki i nieznany stan sterownika. */
+  resetForScenario(): void {
+    this.forget();
     this.alarmsSeen.clear();
-    this.y3Pulses = 0;
+    this.y3Pulses = null;
+    this.calib = {};
   }
 }

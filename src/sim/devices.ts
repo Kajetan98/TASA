@@ -2,37 +2,28 @@ import type { SimDevice } from '../transport/simulator';
 import { AnchorSim } from './anchorSim';
 import type { AnchorSimConfig, DropParams, DropTruth } from './anchorSim';
 import { ScenarioDriver, scenarioById } from './stationScenarios';
-import type { StationScenarioId } from './stationScenarios';
 
 /** Adapter symulatora stacji do transportu; pozwala zmienić scenariusz bez rozłączania. */
 export class StationSimDevice implements SimDevice {
   readonly name = 'stacja uzbrajania';
-  driver: ScenarioDriver = new ScenarioDriver(null);
-  scenarioId: StationScenarioId | null = null;
-  extensions = true;
-  private queued: string[] = [];
+  driver = new ScenarioDriver(null);
+  scenarioId: string | null = null;
+  /** Proponowane rozszerzenie firmware: wiersze IO. */
+  ioLines = true;
 
-  load(id: StationScenarioId | null) {
-    const prevT = this.driver.sim.tMs;
+  load(id: string | null) {
     const sc = id ? scenarioById(id) ?? null : null;
     this.scenarioId = sc?.id ?? null;
-    this.driver = new ScenarioDriver(sc, { extensions: this.extensions, bootOffsetMs: prevT + 500 });
-    this.queued.push(...this.driver.sim.hello());
+    this.driver = new ScenarioDriver(sc, { ioLines: this.ioLines });
   }
 
-  setExtensions(on: boolean) {
-    this.extensions = on;
-    this.load(this.scenarioId);
-  }
-
+  /** Sterownik niczego nie wysyła po otwarciu portu (tryb LOG jest wyłączony). */
   hello(): string[] {
-    return this.driver.sim.hello();
+    return [];
   }
 
   advance(ms: number): string[] {
-    const q = this.queued;
-    this.queued = [];
-    return [...q, ...this.driver.advance(ms)];
+    return this.driver.advance(ms);
   }
 
   command(line: string): void {

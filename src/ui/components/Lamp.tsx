@@ -21,9 +21,11 @@ export const IO_META: IoMeta[] = [
   { key: 'STOP', kind: 'in', desc: 'wyłącznik zatrzymania', toneOn: 'crit' },
   { key: 'START', kind: 'in', desc: 'przycisk panelu' },
   { key: 'M1', kind: 'out', desc: 'napęd płyty' },
-  { key: 'Y1', kind: 'out', desc: 'siłownik szczęk' },
-  { key: 'Y2', kind: 'out', desc: 'siłownik zawleczki' },
-  { key: 'Y3', kind: 'out', desc: 'siłownik wyzwalania' },
+  { key: 'Y1A', kind: 'out', desc: 'szczęki: zacisk' },
+  { key: 'Y1B', kind: 'out', desc: 'szczęki: zwolnienie' },
+  { key: 'Y2A', kind: 'out', desc: 'zawleczka: wsunięcie' },
+  { key: 'Y2B', kind: 'out', desc: 'zawleczka: wysunięcie' },
+  { key: 'Y3', kind: 'out', desc: 'zwolnienie zaczepów' },
 ];
 
 export function Lamp({ meta, value }: { meta: IoMeta; value: boolean | undefined }) {

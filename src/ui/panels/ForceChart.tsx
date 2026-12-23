@@ -7,8 +7,8 @@ import { axisValues, fmt } from '../format';
 import { useResolvedTheme } from '../hooks';
 
 /**
- * Wykres F(x) bieżącego cyklu: naciąg w kolejnych próbach, cofnięcie, rozładowanie,
- * charakterystyka oczekiwana z pasem tolerancji ±10% oraz linie 20 N i 1600 N.
+ * Wykres F(x) bieżącego cyklu: naciąg w kolejnych próbach, cofnięcie, rozładowanie
+ * lub powrót po przerwaniu, charakterystyka oczekiwana z pasem tolerancji ±10% oraz linie 20 N i 1600 N.
  */
 
 const N_SERIES = 7; // a1, a2, cofnięcie, rozładowanie, oczekiwana, tol+, tol−
@@ -24,7 +24,8 @@ export function buildForceData(c: StationCycle | null): uPlot.AlignedData {
       if (r.F === null) continue;
       if (r.stage === 4) pts.push([r.x, attempt <= 1 ? 0 : 1, r.F]);
       else if (r.stage === 5) pts.push([r.x, 2, r.F]);
-      else if (r.stage === 8 && r.F > CONTACT_FORCE_N) pts.push([r.x, 3, r.F]);
+      // Tylko ruch w dół: dojazd w etapie 8 pokrywałby się z cofaniem w tych samych położeniach.
+      else if ((r.state === 'D_RETRACT' || r.state === 'ABORT_RETRACT') && r.F > CONTACT_FORCE_N) pts.push([r.x, 3, r.F]);
     }
     const a = c.attempts[c.attempts.length - 1];
     if (a && a.anchorX !== null && a.anchorF !== null) {
@@ -52,7 +53,7 @@ export function ForceChart({ height = 360 }: { height?: number }) {
       ariaLabel="Siła na płycie w funkcji położenia płyty z charakterystyką oczekiwaną"
       height={height}
       deps={[theme]}
-      version={() => station.rowVersion + (station.lastCycle ? 1e9 : 0)}
+      version={() => station.rowVersion}
       getData={() => buildForceData(station.displayCycle)}
       build={(width, h) => {
         const ink2 = cssVar('--ink-2');
@@ -110,7 +111,7 @@ export function ForceChart({ height = 360 }: { height?: number }) {
             { label: 'naciąg, próba 1', stroke: cssVar('--s1'), width: 2, spanGaps: true, points: { show: false }, value: (_u, v) => (v === null ? '—' : fmt(v, 1)) },
             { label: 'naciąg, próba 2', stroke: cssVar('--s2'), width: 2, spanGaps: true, points: { show: false }, value: (_u, v) => (v === null ? '—' : fmt(v, 1)) },
             { label: 'cofnięcie (siła resztkowa)', stroke: cssVar('--s3'), width: 2, spanGaps: true, points: { show: false }, value: (_u, v) => (v === null ? '—' : fmt(v, 1)) },
-            { label: 'rozładowanie', stroke: ink2, width: 2, dash: [2, 3], spanGaps: true, points: { show: false }, value: (_u, v) => (v === null ? '—' : fmt(v, 1)) },
+            { label: 'cofanie w etapie 8 lub 9', stroke: ink2, width: 2, dash: [2, 3], spanGaps: true, points: { show: false }, value: (_u, v) => (v === null ? '—' : fmt(v, 1)) },
             { label: 'oczekiwana', stroke: cssVar('--ink'), width: 1, spanGaps: true, points: { show: false }, value: (_u, v) => (v === null ? '—' : fmt(v, 1)) },
             { label: 'tolerancja +10%', stroke: cssVar('--rule-strong'), width: 1, spanGaps: true, points: { show: false }, show: true },
             { label: 'tolerancja −10%', stroke: cssVar('--rule-strong'), width: 1, spanGaps: true, points: { show: false }, show: true },

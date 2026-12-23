@@ -89,35 +89,41 @@ export const ANCHOR_SERIAL_BAUD = 115_200;
 
 // ───────────────────────── Stacja uzbrajania ─────────────────────────
 
-/** Prędkość portu szeregowego Nucleo-F446RE (ST-LINK VCP). Do potwierdzenia. */
+/** Prędkość portu szeregowego Nucleo-L476RG (ST-LINK VCP). Kod sterownika: `Serial.begin(115200)`. */
 export const STATION_SERIAL_BAUD = 115_200;
 
-/** Zakończenie linii polecenia. Do potwierdzenia. */
+/** Zakończenie linii polecenia. Kod sterownika przyjmuje `\n` i `\r`. */
 export const STATION_LINE_ENDING = '\n';
 
-/** Okres wiersza LOG [ms]. Praca. */
+/** Okres wiersza LOG [ms]. Praca i kod sterownika. */
 export const STATION_LOG_PERIOD_MS = 20;
 
-/**
- * Jednostka pola `t` w wierszu LOG. 'auto' wykrywa ją z mediany odstępów kolejnych wierszy
- * (odstęp > 1 → ms, w przeciwnym razie s). Do potwierdzenia w firmware.
- */
-export const STATION_TIME_UNIT: 'auto' | 'ms' | 's' = 'auto';
+/** Argument polecenia CAL: znana siła [N] z kropką dziesiętną (kod sterownika: `CAL <N>`, atof). */
+export const formatCalForce = (forceN: number): string => forceN.toFixed(1);
 
-/** Format polecenia kalibracji ze znaną siłą. Do potwierdzenia w firmware. */
-export const formatCalCommand = (forceN: number): string => `CAL ${forceN.toFixed(1)}`;
+/**
+ * Tryb LOG jest po starcie sterownika wyłączony, a polecenie LOG go przełącza. Aplikacja wysyła LOG,
+ * gdy po połączeniu nie ma wierszy przez LOG_FIRST_WAIT_MS albo gdy wiersze ustały na LOG_LOST_WAIT_MS
+ * (dłużej niż ZERO i CAL, które wstrzymują pętlę sterownika do 1 s). Najwyżej LOG_MAX_TRIES razy z rzędu.
+ */
+export const LOG_FIRST_WAIT_MS = 1000;
+export const LOG_LOST_WAIT_MS = 2000;
+export const LOG_MAX_TRIES = 3;
+
+/** Ponowienie zapytania STATUS, gdy sterownik nie odpowiedział [ms]. */
+export const STATUS_RETRY_MS = 1000;
+
+/** Wiersz IO starszy niż [ms] jest nieaktualny (rozszerzenie wysyła go przy zmianie i co 500 ms). */
+export const IO_TIMEOUT_MS = 1500;
+
+/** Czas na zmianę stanu sterownika po START, DISCHARGE i RESET [ms czasu przeglądarki]. */
+export const COMMAND_REACTION_MS = 1000;
 
 /** Nachylenie charakterystyki F(x) przy 6 sprężynach [N/mm]. Praca. */
 export const SLOPE_NOMINAL_N_PER_MM = 25.6;
 
-/** Nachylenie przy braku jednej sprężyny [N/mm]. Praca (21,3 N/mm). */
-export const SLOPE_FIVE_SPRINGS_N_PER_MM = 21.3;
-
 /** Tolerancja nachylenia (±). Praca. */
 export const SLOPE_TOLERANCE = 0.10;
-
-/** Siła na płycie na początku naciągu (napięcie wstępne 6 × 40 N / cos ψ) [N]. Praca. */
-export const PRELOAD_FORCE_N = 277;
 
 /** Siła szczytowa na płycie [N]. Praca. */
 export const PEAK_FORCE_N = 1386;
@@ -132,8 +138,8 @@ export const OVERLOAD_FORCE_N = 1600;
 export const CONTACT_FORCE_N = 20;
 export const RESIDUAL_FORCE_LIMIT_N = 20;
 
-/** Siła resztkowa przy jednym niezatrzaśniętym zaczepie [N]. Praca (ok. 210 N). */
-export const RESIDUAL_ONE_LATCH_N = 210;
+/** Siła resztkowa przy jednym niezatrzaśniętym zaczepie [N]. Kod sterownika: kResidualPerSpring. */
+export const RESIDUAL_ONE_LATCH_N = 209.6;
 
 /** Cofnięcie płyty przy pomiarze siły resztkowej [mm]. Praca. */
 export const BACKOFF_MM = 5;
@@ -141,56 +147,71 @@ export const BACKOFF_MM = 5;
 /** Prędkość naciągu [mm/s]. Praca. */
 export const COCK_SPEED_MM_S = 3;
 
-/** Prędkość dojazdu i powrotu [mm/s]. Praca (10 mm/s). */
-export const FAST_SPEED_MM_S = 10;
-
-/** Droga dojazdu płyty do grotów bez obciążenia [mm]. Praca (190 mm). */
-export const APPROACH_MM = 190;
-
-/** Nominalny czas cyklu uzbrajania [s]. Praca (63 s z symulacji programu). */
-export const ARM_CYCLE_NOMINAL_S = 63;
-
-/** Kryterium przyjęcia: cykl naciągu nie dłuższy niż [s]. Praca. */
-export const ARM_CYCLE_LIMIT_S = 120;
-
-/** Dopasowanie prostej F(x): pominięcie początku i końca naciągu [mm]. Początek do potwierdzenia, koniec 1,5 mm z pracy. */
-export const FIT_SKIP_START_MM = 2;
+/** Dopasowanie prostej F(x): pominięcie początku i końca naciągu [mm]. Kod sterownika: kFitSkipMm, kFitEndMargin. */
+export const FIT_SKIP_START_MM = 3;
 export const FIT_END_MARGIN_MM = 1.5;
 
-/** Rekord próby uzbrajania zamyka się, gdy etap 6 trwa bez ruchu płyty przez [s]. Do potwierdzenia. */
-export const ARM_RECORD_SETTLE_S = 2;
-
-/** Liczba prób naciągu przed rozładowaniem. Praca (2). */
-export const MAX_COCK_ATTEMPTS = 2;
+/** Liczba wierszy LOG w średniej kroczącej siły szczytowej; sterownik uśrednia ok. 100 ms (kForceAvgN). */
+export const PEAK_AVG_ROWS = 5;
 
 // ───────────────────────── Łączność ─────────────────────────
 
 /** Brak ramki dłużej niż [ms] = utrata łączności, blokada poleceń. Wymaganie bezpieczeństwa. */
 export const LINK_TIMEOUT_MS = 500;
 
-/** Czas oczekiwania na odpowiedź STATUS przy otwarciu okna potwierdzenia [ms]. */
-export const STATUS_REFRESH_WAIT_MS = 400;
-
-// ───────────────────────── Etapy GRAFCET ─────────────────────────
+// ───────────────────────── Etapy GRAFCET i stany sterownika ─────────────────────────
 
 export interface StageInfo {
   id: number;
   short: string;
+}
+
+/** Etapy sekwencji (numeracja z README i `station.h` sterownika: kroki GRAFCET 0–9). */
+export const STAGES: readonly StageInfo[] = [
+  { id: 0, short: 'Oczekiwanie' },
+  { id: 1, short: 'Zacisk Y1' },
+  { id: 2, short: 'Zawleczka Y2' },
+  { id: 3, short: 'Dojazd' },
+  { id: 4, short: 'Naciąg' },
+  { id: 5, short: 'Cofnięcie' },
+  { id: 6, short: 'Powrót (uzbrojona)' },
+  { id: 7, short: 'Ponowienie' },
+  { id: 8, short: 'Rozładowanie' },
+  { id: 9, short: 'Przerwanie' },
+];
+
+/**
+ * Stany sterownika w kolejności `enum class State`. Pole `stage` to krok GRAFCET; bazowanie,
+ * zwolnienie szczęk i alarm nie mają numeru. Etap 8 obejmuje pięć stanów.
+ */
+export const STATION_STATES = {
+  INIT: { stage: null, short: 'Bazowanie', description: 'zawleczka (jeżeli jest kotwica) i bazowanie płyty do S1' },
+  IDLE: { stage: 0, short: 'Oczekiwanie', description: 'oczekiwanie na polecenie' },
+  CLAMP: { stage: 1, short: 'Zacisk Y1', description: 'zacisk szczęk na pierścieniu dolnym' },
+  PIN: { stage: 2, short: 'Zawleczka Y2', description: 'wsunięcie zawleczki' },
+  APPROACH: { stage: 3, short: 'Dojazd', description: `dojazd szybki do oparcia prętów (F ≥ ${CONTACT_FORCE_N} N)` },
+  COCK: { stage: 4, short: 'Naciąg', description: `naciąg ${COCK_SPEED_MM_S} mm/s do S2, kontrola nachylenia F(x) i siły szczytowej` },
+  BACKOFF: { stage: 5, short: 'Cofnięcie', description: `cofnięcie o ${BACKOFF_MM} mm, pomiar siły resztkowej` },
+  RETURN: { stage: 6, short: 'Powrót (uzbrojona)', description: 'kotwica uzbrojona, powrót płyty do S1' },
+  RETRY: { stage: 7, short: 'Ponowienie', description: 'powrót do S1 po nieudanej próbie' },
+  D_CLAMP: { stage: 8, short: 'Rozładowanie: zacisk', description: 'rozładowanie, zacisk szczęk' },
+  D_APPROACH: { stage: 8, short: 'Rozładowanie: podparcie', description: 'rozładowanie, dojazd do S2 i podparcie popychaczy' },
+  D_PIN_OUT: { stage: 8, short: 'Rozładowanie: zawleczka', description: 'rozładowanie, wysunięcie zawleczki przy podpartych popychaczach' },
+  D_RELEASE: { stage: 8, short: 'Rozładowanie: impuls Y3', description: 'rozładowanie, impuls Y3 i sprawdzenie, czy pręty przejęły siłę sprężyn' },
+  D_RETRACT: { stage: 8, short: 'Rozładowanie: cofanie', description: 'rozładowanie, kontrolowane cofanie płyty' },
+  ABORT_RETRACT: { stage: 9, short: 'Przerwanie', description: 'naciąg przerwany przed zatrzaśnięciem zaczepów, powrót płyty do S1' },
+  RELEASE: { stage: null, short: 'Zwolnienie szczęk', description: 'zwolnienie szczęk po powrocie płyty do S1' },
+  FAULT: { stage: null, short: 'Alarm', description: 'alarm, napęd zatrzymany; wymaga RESET' },
+} as const satisfies Record<string, { stage: number | null; short: string; description: string }>;
+
+export type StationStateName = keyof typeof STATION_STATES;
+
+export interface StateInfo {
+  stage: number | null;
+  short: string;
   description: string;
 }
 
-/** Etapy sekwencji uzbrajania. Praca (Rys. 20, podrozdział 7.5). */
-export const STAGES: readonly StageInfo[] = [
-  { id: 0, short: 'Oczekiwanie', description: 'oczekiwanie, bazowanie płyty do S1' },
-  { id: 1, short: 'Zacisk Y1', description: 'zacisk szczęk na pierścieniu dolnym' },
-  { id: 2, short: 'Zawleczka Y2', description: 'wsunięcie zawleczki' },
-  { id: 3, short: 'Dojazd', description: `dojazd szybki do oparcia (F > ${CONTACT_FORCE_N} N)` },
-  { id: 4, short: 'Naciąg', description: `naciąg ${COCK_SPEED_MM_S} mm/s do S2, kontrola nachylenia F(x)` },
-  { id: 5, short: 'Cofnięcie', description: `cofnięcie o ${BACKOFF_MM} mm, pomiar siły resztkowej` },
-  { id: 6, short: 'Uzbrojona', description: `siła resztkowa < ${RESIDUAL_FORCE_LIMIT_N} N` },
-  { id: 7, short: 'Ponowienie', description: 'powrót do S1 i ponowienie od etapu 3' },
-  { id: 8, short: 'Rozładowanie', description: 'kontrolowane rozładowanie i alarm' },
-];
-
-export const stageInfo = (id: number): StageInfo =>
-  STAGES.find((s) => s.id === id) ?? { id, short: `Etap ${id}`, description: 'etap spoza sekwencji 0–8' };
+/** Opis stanu; nazwa spoza listy (nowsza wersja programu) jest pokazywana bez opisu. */
+export const stateInfo = (name: string): StateInfo =>
+  (STATION_STATES as Record<string, StateInfo>)[name] ?? { stage: null, short: name, description: 'stan spoza listy znanej aplikacji' };

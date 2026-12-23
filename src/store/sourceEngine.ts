@@ -19,6 +19,8 @@ export abstract class SourceEngine {
   console: ConsoleLine[] = [];
   version = 0;
   private splitter = new LineSplitter(8192);
+  /** Kolejka zapisu: port szeregowy i BLE przyjmują jeden zapis naraz. */
+  private writes: Promise<void> = Promise.resolve();
 
   protected abstract handleLine(line: string): boolean;
   protected abstract onReset(): void;
@@ -85,11 +87,14 @@ export abstract class SourceEngine {
     return this.status === 'connected' && a !== null && a <= LINK_TIMEOUT_MS;
   }
 
-  async writeLine(line: string): Promise<void> {
-    if (!this.transport) throw new Error('Brak połączenia');
+  writeLine(line: string): Promise<void> {
+    const t = this.transport;
+    if (!t) return Promise.reject(new Error('Brak połączenia'));
     this.log('tx', line);
     this.version++;
-    await this.transport.write(line);
+    const w = this.writes.then(() => t.write(line));
+    this.writes = w.catch(() => undefined);
+    return w;
   }
 }
 

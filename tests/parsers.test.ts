@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { LineSplitter } from '../src/protocol/lineSplitter';
 import { anchorCommand, parseAnchorLine } from '../src/protocol/anchorFrames';
-import { detectTimeUnit, parseStationLine } from '../src/protocol/stationFrames';
+import { parseStationLine } from '../src/protocol/stationFrames';
 
 describe('LineSplitter', () => {
   it('składa linie z fragmentów i rozdziela kilka linii w jednym fragmencie', () => {
@@ -78,51 +78,34 @@ describe('parser ramek modułu kotwicy', () => {
 });
 
 describe('parser wierszy stacji', () => {
-  it('przyjmuje istniejący format t, stan, x, F', () => {
-    expect(parseStationLine('12340, 4, 201.35, 512.7')).toEqual({ kind: 'log', t: 12340, stage: 4, x: 201.35, F: 512.7 });
-    expect(parseStationLine('12.34,3,190.00,-0.4')).toEqual({ kind: 'log', t: 12.34, stage: 3, x: 190, F: -0.4 });
-    expect(parseStationLine('100;0;0.00;0.1')).toMatchObject({ kind: 'log', stage: 0 });
-    expect(parseStationLine('100\t0\t0.00\t0.1')).toMatchObject({ kind: 'log', stage: 0 });
+  it('LOG: t_ms,STAN,x,F z nazwą stanu', () => {
+    expect(parseStationLine('12340,COCK,201.35,512.7')).toEqual({ kind: 'log', tMs: 12340, state: 'COCK', x: 201.35, F: 512.7 });
+    expect(parseStationLine('99,ABORT_RETRACT,-0.00,-0.4')).toMatchObject({ kind: 'log', state: 'ABORT_RETRACT', F: -0.4 });
+    expect(parseStationLine('99,D_RELEASE,233.16,nan')).toMatchObject({ kind: 'log', F: null });
+    expect(parseStationLine('99,NOWY_STAN,1,2')).toMatchObject({ kind: 'log', state: 'NOWY_STAN' });
   });
 
-  it('F = nan lub puste pole oznacza brak próbki', () => {
-    expect(parseStationLine('100, 4, 210.0, nan')).toMatchObject({ kind: 'log', F: null });
-    expect(parseStationLine('100, 4, 210.0, ')).toMatchObject({ kind: 'log', F: null });
+  it('STATUS nie jest mylony ze zgłoszeniem alarmu', () => {
+    expect(parseStationLine('IDLE NONE armed=1 latched=1 x=0.00 F=0.3')).toEqual({ kind: 'status', state: 'IDLE', fault: null, armed: true, latched: true, x: 0, F: 0.3 });
+    expect(parseStationLine('FAULT RELEASE_FAILED armed=1 latched=1 x=233.40 F=1155.0')).toMatchObject({ kind: 'status', state: 'FAULT', fault: 'RELEASE_FAILED' });
   });
 
-  it('pomija nagłówek i nie myli innych wierszy z LOG', () => {
-    expect(parseStationLine('t, stan, x, F')).toEqual({ kind: 'header' });
-    expect(parseStationLine('100, 4.5, 1, 2').kind).not.toBe('log'); // etap niecałkowity
-    expect(parseStationLine('Station ready').kind).toBe('text');
+  it('alarm z ostrzeżeniem o zaczepach i bez', () => {
+    expect(parseStationLine('FAULT RELEASE_FAILED (zaczepy moga byc zatrzasniete)')).toMatchObject({ kind: 'alarm', code: 'RELEASE_FAILED', latched: true });
+    expect(parseStationLine('FAULT SPRING_SLOPE')).toMatchObject({ kind: 'alarm', code: 'SPRING_SLOPE', latched: false });
+    expect(parseStationLine('FAULT NOWY_KOD')).toMatchObject({ kind: 'alarm', code: 'NOWY_KOD' });
   });
 
-  it('rozpoznaje wiersze IO i STATUS', () => {
-    const io = parseStationLine('IO S1=1 S2=0 S3=1 S4=1 S5=1 S6=1 STOP=0 START=0 M1=0 Y1=1 Y2=1 Y3=0');
-    expect(io).toMatchObject({ kind: 'io', isStatus: false });
-    if (io.kind === 'io') {
-      expect(io.io.S1).toBe(true);
-      expect(io.io.Y3).toBe(false);
+  it('komunikaty tekstowe i stałe kalibracji', () => {
+    for (const l of ['BRAK KALIBRACJI SILY: ZERO, CAL <N>, potem RESET', 'BLAD: brak NAU7802', 'ODRZUCONO: plyta w ruchu', 'START odrzucony: kotwica ma napiete sprezyny, uzyj DISCHARGE']) {
+      expect(parseStationLine(l), l).toEqual({ kind: 'notice', text: l });
     }
-    const st = parseStationLine('STATUS stan=6 S1=1 S6=1 alarm=NONE');
-    expect(st).toMatchObject({ kind: 'io', stage: 6, alarm: 'NONE', isStatus: true });
+    expect(parseStationLine('kForceNPerCount=0.00023842')).toEqual({ kind: 'calib', name: 'kForceNPerCount', value: '0.00023842' });
+    expect(parseStationLine('cokolwiek').kind).toBe('text');
   });
 
-  it('rozpoznaje kody alarmów w dowolnym wierszu i kasowanie', () => {
-    expect(parseStationLine('ALARM SPRING_SLOPE slope=21.31')).toMatchObject({ kind: 'alarm', codes: ['SPRING_SLOPE'] });
-    expect(parseStationLine('FAULT: OVERLOAD F=1702')).toMatchObject({ kind: 'alarm', codes: ['OVERLOAD'] });
-    expect(parseStationLine('ALARM XYZ_NEW')).toMatchObject({ kind: 'alarm', codes: ['XYZ_NEW'] });
-    expect(parseStationLine('ALARM CLEAR')).toMatchObject({ kind: 'alarmClear' });
-    expect(parseStationLine('ALARM NONE')).toMatchObject({ kind: 'alarmClear' });
-  });
-
-  it('rozpoznaje potwierdzenia', () => {
-    expect(parseStationLine('OK START')).toMatchObject({ kind: 'ack', ok: true, command: 'START' });
-    expect(parseStationLine('ERR START DOOR')).toMatchObject({ kind: 'ack', ok: false, command: 'START' });
-  });
-
-  it('wykrywa jednostkę czasu z odstępu wierszy', () => {
-    expect(detectTimeUnit([1000, 1020, 1040, 1060])).toBe('ms');
-    expect(detectTimeUnit([1.0, 1.02, 1.04, 1.06])).toBe('s');
-    expect(detectTimeUnit([1])).toBeNull();
+  it('wiersz IO (proponowane rozszerzenie)', () => {
+    const io = parseStationLine('IO S=00111100 Y=10001 M=1');
+    expect(io).toMatchObject({ kind: 'io', io: { S1: false, S3: true, S6: true, STOP: false, Y1A: true, Y1B: false, Y3: true, M1: true } });
   });
 });

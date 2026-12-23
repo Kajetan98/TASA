@@ -24,7 +24,7 @@ export interface TrialRecord {
   kind: TrialKind;
   createdAt: string;
   source: TrialSource;
-  /** Scenariusz symulacji (T1–T7) lub wariant zrzutu. */
+  /** Scenariusz symulacji (T1–T14, K) lub wariant zrzutu. */
   scenario: string | null;
   params: TrialParams;
   summary: Record<string, SummaryValue>;
@@ -56,11 +56,13 @@ const r = (v: number | null | undefined, digits = 3): number | null =>
   v === null || v === undefined || !Number.isFinite(v) ? null : Number(v.toFixed(digits));
 
 export function cycleResultLabel(c: StationCycle): string {
-  if (c.kind === 'rozładowanie') return c.finalStage === 0 && c.alarms.length === 0 ? 'ROZŁADOWANA' : 'ROZŁADOWANIE PRZERWANE';
-  if (c.armed) return 'UZBROJONA';
-  if (c.alarms.some((a) => a.code === 'ARM_FAILED')) return 'NIEUDANE, ROZŁADOWANA';
-  if (c.alarms.length) return 'PRZERWANE ALARMEM';
-  return 'NIEZAKOŃCZONE';
+  const fault = c.finalState === 'FAULT';
+  if (!fault && c.finalState !== 'IDLE') return 'NIEZAKOŃCZONE';
+  if (c.kind === 'rozładowanie') return fault ? 'ROZŁADOWANIE PRZERWANE' : 'ROZŁADOWANA';
+  if (c.armed) return fault ? 'UZBROJONA, ALARM PRZY POWROCIE' : 'UZBROJONA';
+  if (fault && c.stagesVisited.includes(8) && !c.latchedWarning) return 'NIEUDANE, ROZŁADOWANA';
+  if (fault && c.stagesVisited.includes(9)) return 'PRZERWANE, SPRĘŻYNY ZWOLNIONE';
+  return fault ? 'ZATRZYMANE ALARMEM' : 'NIEZAKOŃCZONE';
 }
 
 export function buildStationTrial(c: StationCycle, source: TrialSource, scenario: string | null): TrialRecord {
@@ -81,7 +83,8 @@ export function buildStationTrial(c: StationCycle, source: TrialSource, scenario
     strokeMm: r(a1?.stroke ?? null, 2),
     residual1: r(a1?.residualF ?? null, 1),
     residual2: r(a2?.residualF ?? null, 1),
-    finalStage: c.finalStage,
+    finalState: c.finalState,
+    latchedWarning: c.alarms.length === 0 ? null : c.latchedWarning ? 'tak' : 'nie',
     alarms: c.alarms.map((a) => a.code).join(' ') || null,
     y3Pulses: c.y3Pulses,
     result: cycleResultLabel(c),

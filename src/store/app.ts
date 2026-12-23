@@ -3,7 +3,6 @@ import { ANCHOR_SERIAL_BAUD, STATION_LINE_ENDING, STATION_SERIAL_BAUD } from '..
 import type { CsvFormat } from '../export/csv';
 import { AnchorSimDevice, StationSimDevice } from '../sim/devices';
 import type { DropParams } from '../sim/anchorSim';
-import type { StationScenarioId } from '../sim/stationScenarios';
 import { scenarioById } from '../sim/stationScenarios';
 import { SimulatorTransport } from '../transport/simulator';
 import type { Transport, TransportKind } from '../transport/Transport';
@@ -32,12 +31,12 @@ export interface Toast {
 }
 
 interface ScenarioRun {
-  id: StationScenarioId;
+  id: string;
   /** Liczba wykonanych kroków operatora. */
   step: number;
   startedAt: number;
-  /** Czas sterownika [s] w chwili ostatniego kroku operatora. */
-  stepT: number | null;
+  /** Licznik zmian stanu sterownika w chwili ostatniego kroku operatora. */
+  stepChanges: number;
 }
 
 interface AppState {
@@ -67,7 +66,7 @@ interface AppState {
   patchTrial: (t: TrialRecord) => Promise<void>;
   removeTrial: (id: string) => Promise<void>;
   setSimSpeed: (s: number) => void;
-  loadScenario: (id: StationScenarioId | null) => void;
+  loadScenario: (id: string | null) => void;
   setWsUrl: (which: 'anchor' | 'station', url: string) => void;
   setLastDropParams: (p: DropParams) => void;
 }
@@ -152,13 +151,9 @@ export const useApp = create<AppState>((set, get) => ({
     for (const e of [anchor, station]) if (e.transport instanceof SimulatorTransport) e.transport.speed = simSpeed;
   },
   loadScenario: (id) => {
-    // Otwarty rekord cyklu należy do poprzedniego scenariusza: zamknięcie przed przełączeniem.
-    const open = station.model.cycles.flush();
-    if (open) station.onCycle?.(open);
+    station.restart(); // zamyka też otwarty rekord, który należy do poprzedniego scenariusza
     stationSim.load(id);
-    station.model.resetCounters();
-    station.sentCommands = [];
-    set({ scenarioRun: id ? { id, step: 0, startedAt: Date.now(), stepT: null } : null });
+    set({ scenarioRun: id ? { id, step: 0, startedAt: Date.now(), stepChanges: 0 } : null, now: performance.now() });
   },
   setWsUrl: (which, url) => {
     writeLs(which === 'anchor' ? 'tasa-ws-anchor' : 'tasa-ws-station', url);
@@ -234,6 +229,8 @@ station.onCycle = (c) => {
     .catch((e) => app.toast(`Nie zapisano rekordu cyklu: ${e instanceof Error ? e.message : String(e)}`, 'crit'));
 };
 
+station.onNotice = (text) => useApp.getState().toast(text, 'warn');
+
 /** Postęp scenariusza: krok operatora uznany za wykonany po wysłaniu odpowiedniego polecenia. */
 export function noteCommandSent(cmd: string) {
   const s = useApp.getState();
@@ -241,7 +238,7 @@ export function noteCommandSent(cmd: string) {
   if (!run || !isSimulated('station')) return;
   const sc = scenarioById(run.id);
   const next = sc?.operator[run.step];
-  if (next && next.command === cmd) useApp.setState({ scenarioRun: { ...run, step: run.step + 1, stepT: station.model.lastRow?.t ?? null } });
+  if (next && next.command === cmd) useApp.setState({ scenarioRun: { ...run, step: run.step + 1, stepChanges: station.model.stateChanges } });
 }
 
 // ───────────── pętla odświeżania interfejsu ─────────────
@@ -252,6 +249,7 @@ export function startUiLoop() {
   started = true;
   setInterval(() => {
     anchor.tick();
+    station.tick();
     useApp.setState({ now: performance.now(), tick: anchor.version + station.version });
   }, 100);
   void useApp.getState().refreshTrials();

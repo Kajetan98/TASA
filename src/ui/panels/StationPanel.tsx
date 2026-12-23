@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { LINK_TIMEOUT_MS, OVERLOAD_FORCE_N, RESIDUAL_FORCE_LIMIT_N, formatCalCommand, stageInfo } from '../../config/tasa';
+import { formatCalForce, IO_TIMEOUT_MS, LINK_TIMEOUT_MS, OVERLOAD_FORCE_N, RESIDUAL_FORCE_LIMIT_N, stateInfo } from '../../config/tasa';
 import { alarmInfo } from '../../domain/alarms';
 import { checkOutcome, isSettled, scenarioById, STATION_SCENARIOS } from '../../sim/stationScenarios';
-import type { StationScenarioId } from '../../sim/stationScenarios';
+import type { IoValues } from '../../protocol/stationFrames';
 import { connectSource, isSimulated, noteCommandSent, station, useApp } from '../../store/app';
 import type { StationCommand } from '../../store/stationEngine';
 import { isWebSerialSupported } from '../../transport/Transport';
@@ -18,16 +18,24 @@ import { Grafcet } from './Grafcet';
 function lockReason(now: number): string | null {
   if (station.status !== 'connected') return 'Polecenia zablokowane: brak połączenia ze sterownikiem stacji.';
   const age = station.age(now);
-  if (age === null) return 'Polecenia zablokowane: nie odebrano jeszcze żadnego wiersza ze sterownika.';
+  if (station.logFailed) return 'Polecenia zablokowane: sterownik nie wysyła wierszy LOG mimo polecenia LOG. Sprawdź port, zasilanie i wersję programu, potem połącz ponownie.';
+  if (age === null) return 'Polecenia zablokowane: nie odebrano jeszcze żadnego wiersza ze sterownika (aplikacja włącza tryb LOG).';
   if (age > LINK_TIMEOUT_MS) return `Polecenia zablokowane: brak wiersza ze sterownika od ${fmtAge(age)} (limit ${LINK_TIMEOUT_MS} ms).`;
   return null;
 }
 
+/** Wejścia i wyjścia z aktualnego wiersza IO; pusty obiekt, gdy sterownik ich nie wysyła. */
+function freshIo(now: number): IoValues {
+  return station.ioAt !== null && now - station.ioAt <= IO_TIMEOUT_MS ? station.model.io : {};
+}
+
+const yesNo = (v: boolean | null) => (v === null ? 'nieznane' : v ? 'tak' : 'nie');
+
 const ioVal = (v: boolean | undefined) => (v === undefined ? 'brak danych' : v ? '1' : '0');
 
 function ConfirmBody({ cmd, now }: { cmd: 'START' | 'DISCHARGE'; now: number }) {
-  const io = station.model.io;
-  const ioAge = station.ioAt === null ? null : now - station.ioAt;
+  const m = station.model;
+  const io = freshIo(now);
   const rows: [string, string, boolean | undefined][] = [
     ['S3', 'kotwica w gnieździe', io.S3],
     ['S4', 'szczęki zaciśnięte', io.S4],
@@ -39,7 +47,7 @@ function ConfirmBody({ cmd, now }: { cmd: 'START' | 'DISCHARGE'; now: number }) 
       <p>
         {cmd === 'START'
           ? 'Sterownik rozpocznie cykl uzbrajania: zacisk szczęk, zawleczka, dojazd płyty i naciąg sprężyn do ok. 1386 N.'
-          : 'Sterownik wykona kontrolowane rozładowanie: dojazd płyty do S2, wysunięcie zawleczki i jeden impuls Y3 przy podpartych popychaczach.'}
+          : 'Sterownik wykona kontrolowane rozładowanie: dojazd płyty do S2, wysunięcie zawleczki przy podpartych popychaczach, impuls Y3 (najwyżej dwa) i powolne cofanie płyty.'}
       </p>
       <table className="confirm-io">
         <tbody>
@@ -50,13 +58,23 @@ function ConfirmBody({ cmd, now }: { cmd: 'START' | 'DISCHARGE'; now: number }) 
             </tr>
           ))}
           <tr>
-            <td>Etap sterownika</td>
-            <td>{station.model.lastRow ? `${station.model.lastRow.stage} (${stageInfo(station.model.lastRow.stage).short})` : 'brak danych'}</td>
+            <td>Stan sterownika</td>
+            <td>{m.lastRow ? `${m.lastRow.state} (${stateInfo(m.lastRow.state).short})` : 'brak danych'}</td>
+          </tr>
+          <tr>
+            <td>Kotwica uzbrojona / napięte sprężyny</td>
+            <td>{yesNo(m.armed)} / {yesNo(m.latched)}</td>
           </tr>
         </tbody>
       </table>
+      {cmd === 'START' && m.latched && (
+        <p><Status tone="warn">Kotwica ma napięte sprężyny: sterownik odrzuci START. Użyj DISCHARGE.</Status></p>
+      )}
       <p className="muted" style={{ fontSize: 'var(--t-s)' }}>
-        Stan wejść z ostatniego wiersza IO/STATUS {ioAge === null ? '(sterownik nie wysłał wiersza IO)' : `sprzed ${fmtAge(ioAge)}`}. Aplikacja tylko wysyła polecenie; blokady osłony S6, STOP, przekaźnika K1 i warunki Y3 sprawdza sterownik.
+        {io.S3 === undefined
+          ? 'Program sterownika nie wysyła stanu wejść S3–S6 (rozszerzenie: docs/protokol.md, B.5). Przed wysłaniem sprawdź osłonę i kotwicę na stanowisku.'
+          : 'Stan wejść z bieżącego wiersza IO.'}{' '}
+        Aplikacja tylko wysyła polecenie; blokady osłony S6, STOP, przekaźnika K1 i warunki Y3 sprawdza sterownik.
       </p>
       <button type="button" className="btn small" onClick={() => void station.send('STATUS').catch(() => undefined)}>
         Odśwież stan (STATUS)
@@ -109,12 +127,26 @@ function Commands({ now }: { now: number }) {
             <span>Znana siła do kalibracji [N]</span>
             <input type="number" min="1" step="0.1" value={cal} onChange={(e) => setCal(e.target.value)} />
           </label>
-          <button type="button" className="btn" disabled={!!lock || !(calN > 0)} onClick={() => send('CAL', formatCalCommand(calN).replace(/^CAL\s*/, ''))}>
+          <button type="button" className="btn" disabled={!!lock || !(calN > 0)} onClick={() => send('CAL', formatCalForce(calN))}>
             CAL
           </button>
         </div>
         <button type="button" className="btn danger wide" disabled={!!lock} onClick={() => openConfirm('DISCHARGE')}>DISCHARGE (rozładowanie)</button>
       </div>
+      {(station.model.calib.kForceZeroCounts || station.model.calib.kForceNPerCount) && (
+        <div style={{ marginTop: 12, fontSize: 'var(--t-s)' }}>
+          <strong>Wynik kalibracji</strong>
+          <dl className="kv" style={{ marginTop: 4 }}>
+            <dt>kForceZeroCounts</dt>
+            <dd>{station.model.calib.kForceZeroCounts ?? 'wyślij ZERO'}</dd>
+            <dt>kForceNPerCount</dt>
+            <dd>{station.model.calib.kForceNPerCount ?? 'wyślij CAL'}</dd>
+          </dl>
+          <p className="muted" style={{ fontSize: 'var(--t-xs)', margin: '4px 0 0' }}>
+            Wpisz obie wartości do src/config.h programu sterownika; po zaniku zasilania sterownik ich nie pamięta.
+          </p>
+        </div>
+      )}
       <ConfirmDialog
         open={confirm !== null}
         title={confirm === 'DISCHARGE' ? 'Potwierdź rozładowanie' : 'Potwierdź start uzbrajania'}
@@ -146,18 +178,16 @@ function ScenarioBox() {
   const sc = run ? scenarioById(run.id) : null;
   const obs = station.model.observation();
   const stepsDone = !!sc && run!.step >= sc.operator.length;
-  // Płyta musiała się poruszyć po ostatnim poleceniu operatora; inaczej oceniany byłby stan sprzed reakcji sterownika.
-  const m = station.model;
-  const movedAfter = run?.stepT !== null && run?.stepT !== undefined && m.lastMoveT !== null && m.lastMoveT > run.stepT;
-  const settled = !!sc && movedAfter && isSettled(stepsDone, obs) && (obs.stage === 0 || obs.stage === 6 || obs.alarmsSeen.length > 0);
+  // Sterownik musiał zmienić stan po ostatnim poleceniu; inaczej oceniany byłby stan sprzed jego reakcji.
+  const settled = stepsDone && station.model.stateChanges > run!.stepChanges && isSettled(obs);
   const checks = sc && settled ? checkOutcome(sc.expected, obs) : null;
-  const allOk = checks?.every((c) => c.ok);
+  const allOk = checks?.every((c) => c.ok !== false);
   return (
     <section className="scenario" aria-label="Scenariusz symulacji">
       <div className="sheet-head" style={{ marginBottom: 6 }}>
         <h3 style={{ margin: 0 }}>Scenariusz symulacji</h3>
         <div className="btn-row">
-          <select aria-label="Scenariusz" value={run?.id ?? ''} onChange={(e) => load((e.target.value || null) as StationScenarioId | null)}>
+          <select aria-label="Scenariusz" value={run?.id ?? ''} onChange={(e) => load(e.target.value || null)}>
             <option value="">tryb swobodny</option>
             {STATION_SCENARIOS.map((s) => (
               <option key={s.id} value={s.id}>{s.id} {s.name}</option>
@@ -195,7 +225,7 @@ function ScenarioBox() {
                       <td>{c.label}</td>
                       <td>{c.expected}</td>
                       <td>{c.observed}</td>
-                      <td>{c.ok ? <Icon name="ok" label="zgodne" /> : <Icon name="crit" label="niezgodne" />}</td>
+                      <td>{c.ok === null ? <Icon name="dot" label="brak danych" /> : c.ok ? <Icon name="ok" label="zgodne" /> : <Icon name="crit" label="niezgodne" />}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -216,7 +246,7 @@ function NotConnected() {
   return (
     <div className="empty">
       <strong>Brak połączenia ze sterownikiem stacji</strong>
-      <span>Nucleo-F446RE łączy się przez USB (ST-LINK VCP). Bez sprzętu użyj symulatora scenariuszy T1–T7.</span>
+      <span>Nucleo-L476RG łączy się przez USB (ST-LINK VCP). Bez sprzętu użyj symulatora scenariuszy T1–T14.</span>
       <div className="btn-row" style={{ justifyContent: 'center' }}>
         <button type="button" className="btn primary" onClick={() => connectSource('station', 'simulator')}>Połącz z symulatorem</button>
         <button type="button" className="btn" disabled={!isWebSerialSupported()} onClick={() => connectSource('station', 'serial')}>Połącz przez USB</button>
@@ -235,8 +265,8 @@ export function StationPanel() {
   const cyc = station.displayCycle;
   const attempt = cyc?.attempts[cyc.attempts.length - 1] ?? null;
   const connected = station.status === 'connected' || station.status === 'connecting';
-  const alarmNow = (m.activeAlarms ?? []).length > 0;
-  const ioAge = station.ioAt === null ? null : now - station.ioAt;
+  const io = freshIo(now);
+  const hasIo = io.S1 !== undefined;
   const alarms = [...m.alarms].reverse();
 
   return (
@@ -246,18 +276,34 @@ export function StationPanel() {
           <div className="sheet-head">
             <h2>Sekwencja uzbrajania</h2>
             <span className="provenance">
-              {row ? `etap ${row.stage}: ${stageInfo(row.stage).description}` : 'brak wiersza LOG'}
+              {row ? `${row.state}: ${stateInfo(row.state).description}` : 'brak wiersza LOG'}
               {row && stale ? ' (nieaktualne)' : ''}
             </span>
           </div>
-          {!connected && !row ? <NotConnected /> : <Grafcet active={row && !stale ? row.stage : null} visited={cyc?.stagesVisited ?? []} alarm={alarmNow} />}
+          {!connected && !row ? (
+            <NotConnected />
+          ) : (
+            <>
+              <Grafcet state={row && !stale ? row.state : null} visited={cyc?.stagesVisited ?? []} />
+              <p className="chart-caption">
+                Grubsza ramka: etapy odwiedzone w bieżącym lub ostatnim cyklu. Gdy odchyłka zostanie wykryta w etapie 4 już po zatrzaśnięciu zaczepów (przy S2), sterownik przechodzi do etapu 8 zamiast 9.
+              </p>
+              {m.latched && !stale && (
+                <p style={{ margin: '8px 0 0' }}>
+                  <Status tone="warn">
+                    {m.armed ? 'Kotwica uzbrojona: sprężyny napięte, zawleczka powinna pozostać w kotwicy.' : 'Zaczepy mogą trzymać napięte sprężyny. Nie zdejmuj kotwicy przed rozładowaniem (DISCHARGE).'}
+                  </Status>
+                </p>
+              )}
+            </>
+          )}
         </section>
 
         <section className="sheet" aria-label="Siła na płycie w funkcji położenia">
           <div className="sheet-head">
             <h2>Siła na płycie F(x)</h2>
             <span className="provenance">
-              {cyc ? `${cyc.kind === 'rozładowanie' ? 'rozładowanie' : 'cykl uzbrajania'} ${m.cycles.active ? 'w toku' : 'zakończony'}, ${cyc.rows.length} wierszy` : 'wykres pojawi się po rozpoczęciu cyklu'}
+              {cyc ? `${cyc.kind}: ${m.cycles.active ? 'w toku' : 'zakończone'}, ${cyc.rows.length} wierszy` : 'wykres pojawi się po rozpoczęciu cyklu'}
             </span>
           </div>
           <ForceChart />
@@ -265,8 +311,21 @@ export function StationPanel() {
             Charakterystyka oczekiwana poprowadzona od pierwszego punktu dopasowania z nachyleniem {attempt ? fmt(attempt.expectedSlope, 2) : '25,60'} N/mm ({attempt?.expectedSource ?? 'nominalna'}); pas ±10%. Zaznacz zakres myszą, aby powiększyć; dwuklik przywraca widok.
           </p>
           <div className="readouts" style={{ marginTop: 10 }}>
-            <Readout label="Etap" value={row ? row.stage : '—'} sub={row ? stageInfo(row.stage).short : undefined} stale={stale && !!row} />
-            <Readout label="t sterownika" value={row ? fmt(row.t, 2) : '—'} unit="s" stale={stale && !!row} sub={m.unit ? `jednostka w LOG: ${m.unit}` : 'wykrywanie jednostki'} />
+            <Readout
+              label="Etap"
+              value={row ? (stateInfo(row.state).stage ?? '–') : '—'}
+              sub={row ? stateInfo(row.state).short : undefined}
+              tone={row?.state === 'FAULT' ? 'crit' : undefined}
+              stale={stale && !!row}
+            />
+            <Readout
+              label="Kotwica uzbrojona"
+              value={yesNo(m.armed)}
+              tone={m.armed && !stale ? 'good' : undefined}
+              sub={m.latched === null ? 'STATUS w stanie IDLE lub alarmu' : `napięte sprężyny: ${yesNo(m.latched)}`}
+              stale={stale && m.armed !== null}
+            />
+            <Readout label="t sterownika" value={row ? fmt(row.t, 2) : '—'} unit="s" stale={stale && !!row} />
             <Readout label="Położenie x" value={row ? fmt(row.x, 2) : '—'} unit="mm" stale={stale && !!row} />
             <Readout
               label="Siła F"
@@ -303,26 +362,30 @@ export function StationPanel() {
         <section className="sheet" aria-label="Wejścia i wyjścia sterownika">
           <div className="sheet-head">
             <h2>Wejścia i wyjścia</h2>
-            <span className="provenance">{ioAge === null ? 'sterownik nie wysłał wiersza IO' : `wiersz IO sprzed ${fmtAge(ioAge)}`}</span>
+            <span className="provenance">{hasIo ? 'z wiersza IO' : 'brak wierszy IO ze sterownika'}</span>
           </div>
           <div className="io-grid">
             <div>
               <h3 className="io-head">Wejścia</h3>
-              {IO_META.filter((x) => x.kind === 'in').map((x) => <Lamp key={x.key} meta={x} value={m.io[x.key]} />)}
+              {IO_META.filter((x) => x.kind === 'in').map((x) => <Lamp key={x.key} meta={x} value={io[x.key]} />)}
             </div>
             <div>
               <h3 className="io-head">Wyjścia</h3>
-              {IO_META.filter((x) => x.kind === 'out').map((x) => <Lamp key={x.key} meta={x} value={m.io[x.key]} />)}
+              {IO_META.filter((x) => x.kind === 'out').map((x) => <Lamp key={x.key} meta={x} value={io[x.key]} />)}
             </div>
           </div>
-          <p className="muted" style={{ fontSize: 'var(--t-xs)', marginTop: 8 }}>Impulsy Y3 odebrane w tej sesji: {m.y3Pulses}.</p>
+          <p className="muted" style={{ fontSize: 'var(--t-xs)', marginTop: 8 }}>
+            {hasIo
+              ? `Impulsy Y3 odebrane w tej sesji: ${m.y3Pulses ?? 0}.`
+              : 'Obecny program sterownika nie wysyła stanu wejść i wyjść. Krótkie uzupełnienie main.cpp opisuje docs/protokol.md, B.5.'}
+          </p>
         </section>
 
         <section className="sheet" aria-label="Alarmy">
           <div className="sheet-head">
             <h2>Alarmy</h2>
             <span className="provenance">
-              {m.activeAlarms === null ? 'aktywność nieznana' : m.activeAlarms.length ? `aktywne: ${m.activeAlarms.join(', ')}` : 'brak aktywnych według sterownika'}
+              {m.activeAlarm ? `aktywny: ${m.activeAlarm}` : row ? 'brak aktywnego alarmu' : 'brak danych'}
             </span>
           </div>
           {alarms.length === 0 ? (
